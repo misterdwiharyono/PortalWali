@@ -1,0 +1,6 @@
+{
+  "name": "RaporKu",
+  "description": "Portal rapor digital, perkembangan nilai, absensi harian, jadwal pelajaran, dan komunikasi orang tua dengan wali kelas secara real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
