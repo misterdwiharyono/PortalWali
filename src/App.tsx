@@ -3,29 +3,125 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
-import { LoginView, type ParentAuthResult, type TeacherAuthResult } from './components/LoginView';
+import { useEffect, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginView } from './components/LoginView';
 import { ParentDashboard } from './components/ParentDashboard';
 import { TeacherPortal } from './components/TeacherPortal';
+import { auth } from './firebase';
+import {
+  checkIsTeacherUser,
+  getLinkedParentNis,
+  unlinkParentChild,
+} from './services/firestoreSchool';
 
-type AuthSession = ParentAuthResult | TeacherAuthResult | null;
+type ResolvedSession =
+  | { kind: 'loading' }
+  | { kind: 'login'; user: User | null }
+  | { kind: 'teacher'; user: User }
+  | { kind: 'parent'; user: User; nis: string };
 
-export default function App() {
-  // Store Bearer token strictly in React memory (never localStorage/sessionStorage)
-  const [session, setSession] = useState<AuthSession>(null);
+function AppContent() {
+  const [session, setSession] = useState<ResolvedSession>({ kind: 'loading' });
 
-  if (!session) {
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      if (!active) return;
+      if (!currentUser) {
+        setSession({ kind: 'login', user: null });
+        return;
+      }
+
+      setSession({ kind: 'loading' });
+      try {
+        const isTeacher = await checkIsTeacherUser(currentUser);
+        if (!active) return;
+        if (isTeacher) {
+          setSession({ kind: 'teacher', user: currentUser });
+          return;
+        }
+
+        const linkedNis = await getLinkedParentNis(currentUser.uid);
+        if (!active) return;
+        if (linkedNis) {
+          setSession({ kind: 'parent', user: currentUser, nis: linkedNis });
+        } else {
+          setSession({ kind: 'login', user: currentUser });
+        }
+      } catch (err) {
+        console.error('Failed to resolve user role:', err);
+        if (active) {
+          setSession({ kind: 'login', user: currentUser });
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  async function handleLogout() {
+    await signOut(auth);
+    setSession({ kind: 'login', user: null });
+  }
+
+  async function handleSwitchChild() {
+    if (session.kind !== 'parent') return;
+    const currentUser = session.user;
+    await unlinkParentChild(currentUser.uid);
+    setSession({ kind: 'login', user: currentUser });
+  }
+
+  if (session.kind === 'loading') {
     return (
-      <LoginView
-        onParentLogin={(res) => setSession(res)}
-        onTeacherLogin={(res) => setSession(res)}
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <div className="max-w-sm w-full bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+          <div className="h-5 w-32 bg-slate-200 rounded mx-auto animate-pulse" />
+          <div className="h-3 w-48 bg-slate-100 rounded mx-auto animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (session.kind === 'teacher') {
+    return <TeacherPortal user={session.user} onLogout={handleLogout} />;
+  }
+
+  if (session.kind === 'parent') {
+    return (
+      <ParentDashboard
+        user={session.user}
+        nis={session.nis}
+        onSwitchChild={handleSwitchChild}
+        onLogout={handleLogout}
       />
     );
   }
 
-  if (session.role === 'parent') {
-    return <ParentDashboard token={session.token} onLogout={() => setSession(null)} />;
-  }
+  return (
+    <LoginView
+      user={session.user}
+      onParentLinked={(nis) => {
+        if (session.user) {
+          setSession({ kind: 'parent', user: session.user, nis });
+        }
+      }}
+      onTeacherAuthenticated={(user) => {
+        setSession({ kind: 'teacher', user });
+      }}
+      onLogout={handleLogout}
+    />
+  );
+}
 
-  return <TeacherPortal token={session.token} onLogout={() => setSession(null)} />;
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppContent />
+    </ErrorBoundary>
+  );
 }

@@ -1,0 +1,544 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidClaimKey(claimKey) {
+      return claimKey is string && claimKey.size() == 64 && claimKey.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidTimeStr(t) {
+      return t is string && t.size() == 5 && t.matches('^\\d{2}:\\d{2}$');
+    }
+
+    function isValidScoreNum(v) {
+      return (v is int || v is float) && v >= 0 && v <= 100;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isEmailVerified() && request.auth.uid == uid;
+    }
+
+    function isTeacher() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'misterdwiharyono@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isParentOf(nis) {
+      return isEmailVerified() &&
+        exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis == nis;
+    }
+
+    function studentExists(nis) {
+      return exists(/databases/$(database)/documents/students/$(nis));
+    }
+
+    function studentExistsAfter(nis) {
+      return existsAfter(/databases/$(database)/documents/students/$(nis));
+    }
+
+    function isRaporPublished(nis) {
+      return studentExists(nis) &&
+        get(/databases/$(database)/documents/students/$(nis)).data.raporPublished == true;
+    }
+
+    // --- Validation Blueprints (No existing() or diff() inside helpers) ---
+
+    function isValidSchoolSettings(data) {
+      return data.keys().hasAll(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
+        data.keys().hasOnly(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
+        data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120 &&
+        data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 32 &&
+        data.heroImageUrl is string && data.heroImageUrl.size() >= 1 && data.heroImageUrl.size() <= 500 &&
+        !data.heroImageUrl.matches('^data:.*') &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSeedMeta(data) {
+      return data.keys().hasAll(['seeded', 'seededBy', 'seededAt']) &&
+        data.keys().hasOnly(['seeded', 'seededBy', 'seededAt']) &&
+        data.seeded is bool &&
+        isValidId(data.seededBy) &&
+        data.seededBy == request.auth.uid &&
+        data.seededAt is timestamp;
+    }
+
+    function isValidAdminUser(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidStudentClaim(data) {
+      return data.keys().hasAll(['nis', 'createdAt']) &&
+        data.keys().hasOnly(['nis', 'createdAt']) &&
+        isValidId(data.nis) &&
+        data.nis.size() >= 3 && data.nis.size() <= 32 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidParentLink(data, uid) {
+      return data.keys().hasAll(['uid', 'nis', 'claimKey', 'linkedAt']) &&
+        data.keys().hasOnly(['uid', 'nis', 'claimKey', 'linkedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == uid &&
+        isValidId(data.nis) &&
+        data.nis.size() >= 3 && data.nis.size() <= 32 &&
+        isValidClaimKey(data.claimKey) &&
+        data.linkedAt is timestamp;
+    }
+
+    function isValidStudent(data, nis) {
+      return data.keys().hasAll([
+          'nis', 'name', 'birthDate', 'className', 'semester',
+          'academicYear', 'schoolName', 'homeroomTeacher', 'homeroomNote',
+          'parentName', 'raporPublished', 'raporPublishedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'nis', 'name', 'birthDate', 'className', 'semester',
+          'academicYear', 'schoolName', 'homeroomTeacher', 'homeroomNote',
+          'parentName', 'raporPublished', 'raporPublishedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.nis) && data.nis == nis && data.nis.size() >= 3 && data.nis.size() <= 32 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidDateStr(data.birthDate) &&
+        data.className is string && data.className.size() >= 1 && data.className.size() <= 32 &&
+        data.semester is string && data.semester.size() >= 1 && data.semester.size() <= 32 &&
+        data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 32 &&
+        data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120 &&
+        data.homeroomTeacher is string && data.homeroomTeacher.size() >= 1 && data.homeroomTeacher.size() <= 120 &&
+        data.homeroomNote is string && data.homeroomNote.size() >= 1 && data.homeroomNote.size() <= 1200 &&
+        data.parentName is string && data.parentName.size() >= 1 && data.parentName.size() <= 120 &&
+        data.raporPublished is bool &&
+        ((data.raporPublished == false && data.raporPublishedAt == null) ||
+         (data.raporPublished == true && data.raporPublishedAt is timestamp)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLearningScore(data, nis, scoreId) {
+      return data.keys().hasAll([
+          'id', 'nis', 'subject', 'assessmentType', 'title',
+          'score', 'kkm', 'teacherName', 'note', 'date', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'nis', 'subject', 'assessmentType', 'title',
+          'score', 'kkm', 'teacherName', 'note', 'date', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == scoreId &&
+        isValidId(data.nis) && data.nis == nis &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.assessmentType in ['Tugas', 'Ulangan Harian', 'Kuis', 'Praktik', 'Proyek'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        isValidScoreNum(data.score) &&
+        isValidScoreNum(data.kkm) &&
+        data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120 &&
+        data.note is string && data.note.size() >= 1 && data.note.size() <= 400 &&
+        isValidDateStr(data.date) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGrade(data, nis, gradeId) {
+      return data.keys().hasAll([
+          'id', 'nis', 'subject', 'teacherName', 'kkm',
+          'tugas', 'uh', 'uts', 'uas', 'finalScore', 'predicate', 'description', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'nis', 'subject', 'teacherName', 'kkm',
+          'tugas', 'uh', 'uts', 'uas', 'finalScore', 'predicate', 'description', 'updatedAt'
+        ]) &&
+        isValidId(data.id) && data.id == gradeId &&
+        isValidId(data.nis) && data.nis == nis &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120 &&
+        isValidScoreNum(data.kkm) &&
+        isValidScoreNum(data.tugas) &&
+        isValidScoreNum(data.uh) &&
+        isValidScoreNum(data.uts) &&
+        isValidScoreNum(data.uas) &&
+        isValidScoreNum(data.finalScore) &&
+        data.predicate in ['A', 'B', 'C', 'D'] &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 600 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProgressPoint(data, nis, pointId) {
+      return data.keys().hasAll(['id', 'nis', 'label', 'averageScore', 'recordedAt']) &&
+        data.keys().hasOnly(['id', 'nis', 'label', 'averageScore', 'recordedAt']) &&
+        isValidId(data.id) && data.id == pointId &&
+        isValidId(data.nis) && data.nis == nis &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 32 &&
+        isValidScoreNum(data.averageScore) &&
+        data.recordedAt is timestamp;
+    }
+
+    function isValidAttendance(data, nis, attId) {
+      return data.keys().hasAll(['id', 'nis', 'date', 'status', 'note', 'recordedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'nis', 'date', 'status', 'note', 'recordedBy', 'updatedAt']) &&
+        isValidId(data.id) && data.id == attId &&
+        isValidId(data.nis) && data.nis == nis &&
+        isValidDateStr(data.date) &&
+        data.status in ['Hadir', 'Izin', 'Sakit', 'Alpha'] &&
+        data.note is string && data.note.size() >= 1 && data.note.size() <= 300 &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 120 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleItem(data, scheduleId) {
+      return data.keys().hasAll([
+          'id', 'className', 'day', 'startTime', 'endTime', 'subject', 'teacher', 'room', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'className', 'day', 'startTime', 'endTime', 'subject', 'teacher', 'room', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == scheduleId &&
+        data.className is string && data.className.size() >= 1 && data.className.size() <= 32 &&
+        data.day in ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'] &&
+        isValidTimeStr(data.startTime) &&
+        isValidTimeStr(data.endTime) &&
+        data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+        data.teacher is string && data.teacher.size() >= 1 && data.teacher.size() <= 120 &&
+        data.room is string && data.room.size() >= 1 && data.room.size() <= 64 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidMessage(data, nis, msgId) {
+      return data.keys().hasAll([
+          'id', 'nis', 'senderRole', 'senderName', 'senderUid', 'category', 'content', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'nis', 'senderRole', 'senderName', 'senderUid', 'category', 'content', 'createdAt'
+        ]) &&
+        isValidId(data.id) && data.id == msgId &&
+        isValidId(data.nis) && data.nis == nis &&
+        data.senderRole in ['parent', 'teacher'] &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120 &&
+        isValidId(data.senderUid) &&
+        data.senderUid == request.auth.uid &&
+        data.category in ['Masukan', 'Pertanyaan Nilai', 'Izin / Absensi', 'Konsultasi'] &&
+        data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data, nis, notifId) {
+      return data.keys().hasAll(['id', 'nis', 'type', 'title', 'message', 'createdAt', 'read']) &&
+        data.keys().hasOnly(['id', 'nis', 'type', 'title', 'message', 'createdAt', 'read']) &&
+        isValidId(data.id) && data.id == notifId &&
+        isValidId(data.nis) && data.nis == nis &&
+        data.type in ['grade', 'attendance', 'message', 'note', 'rapor'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.read is bool;
+    }
+
+    // --- Collection Rules (Order: Auth -> Static Validation -> Relational Checks) ---
+
+    // Public school branding (non-PII)
+    match /settings/school {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isEmailVerified() &&
+        isValidSchoolSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isTeacher();
+      allow update: if isEmailVerified() &&
+        isValidSchoolSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
+        isTeacher();
+      allow delete: if false;
+    }
+
+    // One-time demo seed sentinel
+    match /settings/seedMeta {
+      allow get: if isTeacher();
+      allow list: if false;
+      allow create: if isEmailVerified() &&
+        isValidSeedMeta(incoming()) &&
+        incoming().seeded == true &&
+        incoming().seededAt == request.time &&
+        isTeacher();
+      allow update, delete: if false;
+    }
+
+    // Teacher / Admin Registry
+    match /admins/{uid} {
+      allow get: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+      allow list: if isTeacher();
+      allow create: if isEmailVerified() &&
+        isValidId(uid) &&
+        isValidAdminUser(incoming(), uid) &&
+        incoming().createdAt == request.time &&
+        isTeacher();
+      allow update: if false;
+      allow delete: if isEmailVerified() && isValidId(uid) && isTeacher();
+    }
+
+    // Unenumerable SHA-256(nis|birthDate) lookup index for parent verification
+    match /studentClaimIndex/{claimKey} {
+      allow get: if isEmailVerified() && isValidClaimKey(claimKey);
+      allow list: if false;
+      allow create: if isEmailVerified() &&
+        isValidClaimKey(claimKey) &&
+        isValidStudentClaim(incoming()) &&
+        incoming().createdAt == request.time &&
+        isTeacher();
+      allow update: if false;
+      allow delete: if isEmailVerified() && isValidClaimKey(claimKey) && isTeacher();
+    }
+
+    // Verified parent-to-child links (parent may only bind to a valid claimKey)
+    match /parentLinks/{uid} {
+      allow get: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+      allow list: if isTeacher();
+      allow create: if isOwner(uid) &&
+        isValidId(uid) &&
+        isValidParentLink(incoming(), uid) &&
+        incoming().linkedAt == request.time &&
+        exists(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)) &&
+        get(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)).data.nis == incoming().nis;
+      allow update: if isOwner(uid) &&
+        isValidId(uid) &&
+        isValidParentLink(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().linkedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['nis', 'claimKey', 'linkedAt']) &&
+        exists(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)) &&
+        get(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)).data.nis == incoming().nis;
+      allow delete: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+    }
+
+    // Master Student Records (PII protected)
+    match /students/{nis} {
+      allow get: if isEmailVerified() && isValidId(nis) && (isTeacher() || isParentOf(nis));
+      allow list: if isTeacher();
+      allow create: if isEmailVerified() &&
+        isValidId(nis) &&
+        isValidStudent(incoming(), nis) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isTeacher();
+      allow update: if isEmailVerified() &&
+        isValidId(nis) &&
+        isValidStudent(incoming(), nis) &&
+        incoming().nis == existing().nis &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['homeroomNote', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['raporPublished', 'raporPublishedAt', 'updatedAt']) &&
+            ((incoming().raporPublished == true && incoming().raporPublishedAt == request.time) ||
+             (incoming().raporPublished == false && incoming().raporPublishedAt == null))) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYear', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'birthDate', 'className', 'semester', 'academicYear',
+            'schoolName', 'homeroomTeacher', 'homeroomNote', 'parentName', 'updatedAt'
+          ]) && incoming().raporPublished == existing().raporPublished && incoming().raporPublishedAt == existing().raporPublishedAt)
+        ) &&
+        isTeacher();
+      allow delete: if isEmailVerified() && isValidId(nis) && isTeacher();
+
+      // Classroom Learning Scores (Parent view queries latest 10)
+      match /learningScores/{scoreId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(scoreId) &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(scoreId) &&
+          isValidLearningScore(incoming(), nis, scoreId) &&
+          incoming().createdAt == request.time &&
+          isTeacher() &&
+          studentExistsAfter(nis);
+        allow update: if false;
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(scoreId) && isTeacher();
+      }
+
+      // Official Semester Rapor Grades (STRICTLY gated by raporPublished == true for parents)
+      match /grades/{gradeId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(gradeId) &&
+          (isTeacher() || (isParentOf(nis) && isRaporPublished(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (isParentOf(nis) && isRaporPublished(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(gradeId) &&
+          isValidGrade(incoming(), nis, gradeId) &&
+          incoming().updatedAt == request.time &&
+          isTeacher() &&
+          studentExistsAfter(nis);
+        allow update: if isEmailVerified() &&
+          isValidId(nis) && isValidId(gradeId) &&
+          isValidGrade(incoming(), nis, gradeId) &&
+          incoming().id == existing().id &&
+          incoming().nis == existing().nis &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'subject', 'teacherName', 'kkm', 'tugas', 'uh', 'uts', 'uas',
+            'finalScore', 'predicate', 'description', 'updatedAt'
+          ]) &&
+          isTeacher();
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(gradeId) && isTeacher();
+      }
+
+      // Student Learning Progress Trend Points
+      match /progress/{pointId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(pointId) &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(pointId) &&
+          isValidProgressPoint(incoming(), nis, pointId) &&
+          incoming().recordedAt == request.time &&
+          isTeacher() &&
+          studentExistsAfter(nis);
+        allow update: if isEmailVerified() &&
+          isValidId(nis) && isValidId(pointId) &&
+          isValidProgressPoint(incoming(), nis, pointId) &&
+          incoming().id == existing().id &&
+          incoming().nis == existing().nis &&
+          incoming().recordedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'averageScore', 'recordedAt']) &&
+          isTeacher();
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(pointId) && isTeacher();
+      }
+
+      // Daily Attendance Records (keyed by YYYY-MM-DD)
+      match /attendance/{attId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(attId) &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(attId) &&
+          isValidAttendance(incoming(), nis, attId) &&
+          incoming().updatedAt == request.time &&
+          isTeacher() &&
+          studentExistsAfter(nis);
+        allow update: if isEmailVerified() &&
+          isValidId(nis) && isValidId(attId) &&
+          isValidAttendance(incoming(), nis, attId) &&
+          incoming().id == existing().id &&
+          incoming().nis == existing().nis &&
+          incoming().date == existing().date &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'recordedBy', 'updatedAt']) &&
+          isTeacher();
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(attId) && isTeacher();
+      }
+
+      // Parent-Teacher Messages
+      match /messages/{msgId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(msgId) &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(msgId) &&
+          isValidMessage(incoming(), nis, msgId) &&
+          incoming().createdAt == request.time && (
+            (incoming().senderRole == 'teacher' && isTeacher() && studentExistsAfter(nis)) ||
+            (incoming().senderRole == 'parent' && studentExists(nis) && isParentOf(nis))
+          );
+        allow update: if false;
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(msgId) && isTeacher();
+      }
+
+      // Parent Activity Notifications
+      match /notifications/{notifId} {
+        allow get: if isEmailVerified() && isValidId(nis) && isValidId(notifId) &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow list: if isEmailVerified() && isValidId(nis) &&
+          resource.data.nis == nis &&
+          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow create: if isEmailVerified() &&
+          isValidId(nis) && isValidId(notifId) &&
+          isValidNotification(incoming(), nis, notifId) &&
+          incoming().read == false &&
+          incoming().createdAt == request.time &&
+          isTeacher() &&
+          studentExistsAfter(nis);
+        allow update: if isEmailVerified() &&
+          isValidId(nis) && isValidId(notifId) &&
+          isValidNotification(incoming(), nis, notifId) &&
+          incoming().id == existing().id &&
+          incoming().nis == existing().nis &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['read']) && (
+            isTeacher() ||
+            (existing().read == false && incoming().read == true && studentExists(nis) && isParentOf(nis))
+          );
+        allow delete: if isEmailVerified() && isValidId(nis) && isValidId(notifId) && isTeacher();
+      }
+    }
+
+    // Class Schedules (Parent queries strictly scoped to their linked child's className)
+    match /schedules/{scheduleId} {
+      allow get: if isEmailVerified() && isValidId(scheduleId) && (
+        isTeacher() ||
+        (exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
+         resource.data.className == get(/databases/$(database)/documents/students/$(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis)).data.className)
+      );
+      allow list: if isEmailVerified() && (
+        isTeacher() ||
+        (exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
+         resource.data.className == get(/databases/$(database)/documents/students/$(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis)).data.className)
+      );
+      allow create: if isEmailVerified() &&
+        isValidId(scheduleId) &&
+        isValidScheduleItem(incoming(), scheduleId) &&
+        incoming().createdAt == request.time &&
+        isTeacher();
+      allow update: if isEmailVerified() &&
+        isValidId(scheduleId) &&
+        isValidScheduleItem(incoming(), scheduleId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['className', 'day', 'startTime', 'endTime', 'subject', 'teacher', 'room']) &&
+        isTeacher();
+      allow delete: if isEmailVerified() && isValidId(scheduleId) && isTeacher();
+    }
+  }
+}

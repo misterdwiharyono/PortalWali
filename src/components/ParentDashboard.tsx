@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   AlertCircle,
   Bell,
@@ -10,11 +11,25 @@ import {
   Download,
   LogOut,
   MessageSquare,
+  RefreshCw,
   Search,
   Send,
   X,
   XCircle,
 } from 'lucide-react';
+import {
+  MAX_PARENT_LEARNING_SCORES,
+  markNotificationsRead,
+  sendParentMessage,
+  subscribeAttendance,
+  subscribeClassSchedule,
+  subscribeGrades,
+  subscribeLearningScores,
+  subscribeMessages,
+  subscribeNotifications,
+  subscribeProgressHistory,
+  subscribeStudentRecord,
+} from '../services/firestoreSchool';
 import type {
   AppNotification,
   AttendanceRecord,
@@ -23,10 +38,9 @@ import type {
   LearningProgressPoint,
   LearningScoreEntry,
   MessageCategory,
-  ParentDashboardPayload,
   ParentTeacherMessage,
   ScheduleItem,
-  SchoolSettings,
+  StudentRecord,
   SubjectGrade,
 } from '../types';
 import { downloadReportCardPdf } from '../utils/pdfExport';
@@ -37,14 +51,16 @@ type ParentTab = 'overview' | 'grades' | 'progress' | 'schedule' | 'messages';
 type GradesSubTab = 'learning' | 'rapor';
 
 interface ParentDashboardProps {
-  token: string;
-  onLogout: () => void;
+  user: User;
+  nis: string;
+  onSwitchChild: () => Promise<void>;
+  onLogout: () => Promise<void>;
 }
 
 const DAYS_OF_WEEK: DayOfWeek[] = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
 
 function getTodayIndonesianDay(): DayOfWeek {
-  const dayIndex = new Date().getDay(); // 0=Sun, 1=Mon, ...
+  const dayIndex = new Date().getDay();
   const map: Record<number, DayOfWeek> = {
     1: 'Senin',
     2: 'Selasa',
@@ -118,16 +134,30 @@ function renderAttendanceStatus(status: AttendanceStatus) {
   }
 }
 
-export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
-  const [data, setData] = useState<ParentDashboardPayload | null>(null);
+export function ParentDashboard({
+  user,
+  nis,
+  onSwitchChild,
+  onLogout,
+}: ParentDashboardProps) {
+  const [student, setStudent] = useState<StudentRecord | null>(null);
+  const [learningScores, setLearningScores] = useState<LearningScoreEntry[]>([]);
+  const [grades, setGrades] = useState<SubjectGrade[]>([]);
+  const [progressHistory, setProgressHistory] = useState<LearningProgressPoint[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
+  const [messages, setMessages] = useState<ParentTeacherMessage[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ParentTab>('overview');
 
   // Notifications UI
   const [notifOpen, setNotifOpen] = useState(false);
   const [liveToast, setLiveToast] = useState<AppNotification | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const initialNotifLoadedRef = useRef(false);
 
   // Grades & Learning Scores view state
   const [gradesSubTab, setGradesSubTab] = useState<GradesSubTab>('learning');
@@ -144,264 +174,92 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
   const [msgSending, setMsgSending] = useState(false);
   const [msgError, setMsgError] = useState<string | null>(null);
 
-  const showToast = useCallback((notif: AppNotification) => {
-    setLiveToast(notif);
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setLiveToast(null);
-    }, 6500);
-  }, []);
+  useEffect(() => {
+    if (!user?.uid || !nis) return;
 
-  const fetchDashboard = useCallback(async () => {
-    try {
-      const res = await fetch('/api/parent/dashboard', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.status === 401) {
-        onLogout();
+    initialNotifLoadedRef.current = false;
+    seenNotifIdsRef.current = new Set();
+    setLoading(true);
+
+    const unsubStudent = subscribeStudentRecord(nis, (rec) => {
+      setStudent(rec);
+      setLoading(false);
+    });
+    const unsubScores = subscribeLearningScores(
+      nis,
+      MAX_PARENT_LEARNING_SCORES,
+      setLearningScores,
+    );
+    const unsubProgress = subscribeProgressHistory(nis, setProgressHistory);
+    const unsubAtt = subscribeAttendance(nis, setAttendance);
+    const unsubMsgs = subscribeMessages(nis, setMessages);
+    const unsubNotifs = subscribeNotifications(nis, (list) => {
+      setNotifications(list);
+      if (!initialNotifLoadedRef.current) {
+        initialNotifLoadedRef.current = true;
+        for (const n of list) {
+          seenNotifIdsRef.current.add(n.id);
+        }
         return;
       }
-      if (!res.ok) {
-        throw new Error('Gagal memuat data rapor.');
+      const newestUnread = list.find(
+        (n) => !n.read && !seenNotifIdsRef.current.has(n.id),
+      );
+      for (const n of list) {
+        seenNotifIdsRef.current.add(n.id);
       }
-      const payload = (await res.json()) as ParentDashboardPayload;
-      setData(payload);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Terjadi kesalahan saat memuat data.');
-    } finally {
-      setLoading(false);
-    }
-  }, [token, onLogout]);
-
-  useEffect(() => {
-    fetchDashboard();
-  }, [fetchDashboard]);
-
-  // Real-time WebSocket subscription
-  useEffect(() => {
-    let ws: WebSocket | null = null;
-    let reconnectTimeout: number | null = null;
-    let isDisposed = false;
-
-    const connect = () => {
-      if (isDisposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-
-      ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'auth', token }));
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type: string;
-            learningScore?: LearningScoreEntry;
-            learningScoreId?: string;
-            raporPublished?: boolean;
-            raporPublishedAt?: string | null;
-            grades?: SubjectGrade[];
-            grade?: SubjectGrade;
-            gradeId?: string;
-            progressHistory?: LearningProgressPoint[];
-            record?: AttendanceRecord;
-            schedule?: ScheduleItem[];
-            homeroomNote?: string;
-            schoolSettings?: SchoolSettings;
-            message?: ParentTeacherMessage;
-            notification?: AppNotification;
-          };
-
-          if (msg.type === 'learningScore:created' && msg.learningScore) {
-            const incoming = msg.learningScore;
-            setData((prev) => {
-              if (!prev) return prev;
-              const filtered = prev.learningScores.filter((l) => l.id !== incoming.id);
-              const nextScores = [incoming, ...filtered]
-                .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-                .slice(0, 10);
-              const nextProgress = msg.progressHistory ?? prev.progressHistory;
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return {
-                ...prev,
-                learningScores: nextScores,
-                progressHistory: nextProgress,
-                notifications: nextNotifs,
-              };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'learningScore:deleted' && msg.learningScoreId) {
-            setData((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    learningScores: prev.learningScores.filter(
-                      (l) => l.id !== msg.learningScoreId,
-                    ),
-                  }
-                : prev,
-            );
-          } else if (
-            msg.type === 'rapor:published' &&
-            typeof msg.raporPublished === 'boolean'
-          ) {
-            setData((prev) => {
-              if (!prev) return prev;
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return {
-                ...prev,
-                raporPublished: msg.raporPublished!,
-                raporPublishedAt: msg.raporPublishedAt ?? null,
-                grades: msg.raporPublished ? msg.grades ?? [] : [],
-                student: {
-                  ...prev.student,
-                  raporPublished: msg.raporPublished!,
-                  raporPublishedAt: msg.raporPublishedAt ?? null,
-                },
-                notifications: nextNotifs,
-              };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'grade:updated' && msg.grade) {
-            const updatedGrade = msg.grade;
-            setData((prev) => {
-              if (!prev || !prev.raporPublished) return prev;
-              const exists = prev.grades.some((g) => g.id === updatedGrade.id);
-              const nextGrades = exists
-                ? prev.grades.map((g) => (g.id === updatedGrade.id ? updatedGrade : g))
-                : [...prev.grades, updatedGrade].sort((a, b) =>
-                    a.subject.localeCompare(b.subject, 'id'),
-                  );
-              const nextProgress = msg.progressHistory ?? prev.progressHistory;
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return {
-                ...prev,
-                grades: nextGrades,
-                progressHistory: nextProgress,
-                notifications: nextNotifs,
-              };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'grade:deleted' && msg.gradeId) {
-            setData((prev) =>
-              prev
-                ? { ...prev, grades: prev.grades.filter((g) => g.id !== msg.gradeId) }
-                : prev,
-            );
-          } else if (msg.type === 'attendance:updated' && msg.record) {
-            const rec = msg.record;
-            setData((prev) => {
-              if (!prev) return prev;
-              const exists = prev.attendance.some((a) => a.id === rec.id);
-              const nextAtt = exists
-                ? prev.attendance.map((a) => (a.id === rec.id ? rec : a))
-                : [rec, ...prev.attendance].sort((a, b) => b.date.localeCompare(a.date));
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return { ...prev, attendance: nextAtt, notifications: nextNotifs };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'schedule:updated' && msg.schedule) {
-            setData((prev) => (prev ? { ...prev, schedule: msg.schedule! } : prev));
-          } else if (msg.type === 'note:updated' && typeof msg.homeroomNote === 'string') {
-            setData((prev) => {
-              if (!prev) return prev;
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return {
-                ...prev,
-                student: { ...prev.student, homeroomNote: msg.homeroomNote! },
-                notifications: nextNotifs,
-              };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'message:new' && msg.message) {
-            const incoming = msg.message;
-            setData((prev) => {
-              if (!prev) return prev;
-              const exists = prev.messages.some((m) => m.id === incoming.id);
-              const nextMessages = exists ? prev.messages : [...prev.messages, incoming];
-              const nextNotifs =
-                msg.notification && !prev.notifications.some((n) => n.id === msg.notification!.id)
-                  ? [msg.notification, ...prev.notifications]
-                  : prev.notifications;
-              return { ...prev, messages: nextMessages, notifications: nextNotifs };
-            });
-            if (msg.notification) showToast(msg.notification);
-          } else if (msg.type === 'settings:updated' && msg.schoolSettings) {
-            const nextSettings = msg.schoolSettings;
-            setData((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    student: {
-                      ...prev.student,
-                      schoolName: nextSettings.schoolName,
-                      academicYear: nextSettings.academicYear,
-                    },
-                  }
-                : prev,
-            );
-          }
-        } catch {
-          // Ignore malformed frame
+      if (newestUnread) {
+        setLiveToast(newestUnread);
+        if (toastTimerRef.current) {
+          window.clearTimeout(toastTimerRef.current);
         }
-      };
-
-      ws.onclose = () => {
-        if (!isDisposed) {
-          reconnectTimeout = window.setTimeout(connect, 2500);
-        }
-      };
-    };
-
-    connect();
+        toastTimerRef.current = window.setTimeout(() => {
+          setLiveToast(null);
+        }, 6500);
+      }
+    });
 
     return () => {
-      isDisposed = true;
-      if (reconnectTimeout) window.clearTimeout(reconnectTimeout);
-      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-      ws?.close();
+      unsubStudent();
+      unsubScores();
+      unsubProgress();
+      unsubAtt();
+      unsubMsgs();
+      unsubNotifs();
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
-  }, [token, showToast]);
+  }, [user?.uid, nis]);
 
-  async function markAllNotificationsRead() {
-    if (!data) return;
+  // Strict Firestore Rapor Gate: only subscribe to official grades when raporPublished === true
+  const raporPublished = Boolean(student?.raporPublished);
+  const raporPublishedAt = student?.raporPublishedAt ?? null;
+  const studentClassName = student?.className ?? '';
+
+  useEffect(() => {
+    if (!user?.uid || !nis || !raporPublished) {
+      setGrades([]);
+      return;
+    }
+    return subscribeGrades(nis, setGrades);
+  }, [user?.uid, nis, raporPublished]);
+
+  useEffect(() => {
+    if (!user?.uid || !studentClassName) {
+      setSchedule([]);
+      return;
+    }
+    return subscribeClassSchedule(studentClassName, setSchedule);
+  }, [user?.uid, studentClassName]);
+
+  async function handleMarkAllRead() {
+    const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
+    if (unreadIds.length === 0) return;
     try {
-      await fetch('/api/parent/notifications/read', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({}),
-      });
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              notifications: prev.notifications.map((n) => ({ ...n, read: true })),
-            }
-          : prev,
-      );
+      await markNotificationsRead(nis, unreadIds);
     } catch {
-      // Ignore error
+      // Error handled by Firestore handler
     }
   }
 
@@ -412,30 +270,16 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
       setMsgError('Tulis pesan atau masukan terlebih dahulu.');
       return;
     }
+    if (!student) return;
 
     setMsgSending(true);
     try {
-      const res = await fetch('/api/parent/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          category: msgCategory,
-          content: msgContent.trim(),
-        }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        setMsgError(result.error || 'Gagal mengirim pesan.');
-        return;
-      }
-      const created = result as ParentTeacherMessage;
-      setData((prev) => {
-        if (!prev) return prev;
-        if (prev.messages.some((m) => m.id === created.id)) return prev;
-        return { ...prev, messages: [...prev.messages, created] };
+      await sendParentMessage({
+        nis: student.nis,
+        senderName: student.parentName,
+        senderUid: user.uid,
+        category: msgCategory,
+        content: msgContent.trim(),
       });
       setMsgContent('');
     } catch {
@@ -446,44 +290,37 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
   }
 
   const unreadCount = useMemo(
-    () => data?.notifications.filter((n) => !n.read).length ?? 0,
-    [data?.notifications],
+    () => notifications.filter((n) => !n.read).length,
+    [notifications],
   );
 
   const learningAverage = useMemo(() => {
-    if (!data || data.learningScores.length === 0) return 0;
-    return (
-      data.learningScores.reduce((acc, item) => acc + item.score, 0) /
-      data.learningScores.length
-    );
-  }, [data]);
+    if (learningScores.length === 0) return 0;
+    return learningScores.reduce((acc, item) => acc + item.score, 0) / learningScores.length;
+  }, [learningScores]);
 
   const averageScore = useMemo(() => {
-    if (!data || !data.raporPublished || data.grades.length === 0) return 0;
-    return data.grades.reduce((acc, g) => acc + g.finalScore, 0) / data.grades.length;
-  }, [data]);
+    if (!raporPublished || grades.length === 0) return 0;
+    return grades.reduce((acc, g) => acc + g.finalScore, 0) / grades.length;
+  }, [raporPublished, grades]);
 
   const passedSubjectsCount = useMemo(() => {
-    if (!data || !data.raporPublished) return 0;
-    return data.grades.filter((g) => g.finalScore >= g.kkm).length;
-  }, [data]);
+    if (!raporPublished) return 0;
+    return grades.filter((g) => g.finalScore >= g.kkm).length;
+  }, [raporPublished, grades]);
 
   const attendanceStats = useMemo(() => {
-    if (!data) {
-      return { hadir: 0, izin: 0, sakit: 0, alpha: 0, total: 0, rate: 0 };
-    }
-    const hadir = data.attendance.filter((a) => a.status === 'Hadir').length;
-    const izin = data.attendance.filter((a) => a.status === 'Izin').length;
-    const sakit = data.attendance.filter((a) => a.status === 'Sakit').length;
-    const alpha = data.attendance.filter((a) => a.status === 'Alpha').length;
-    const total = data.attendance.length;
+    const hadir = attendance.filter((a) => a.status === 'Hadir').length;
+    const izin = attendance.filter((a) => a.status === 'Izin').length;
+    const sakit = attendance.filter((a) => a.status === 'Sakit').length;
+    const alpha = attendance.filter((a) => a.status === 'Alpha').length;
+    const total = attendance.length;
     const rate = total > 0 ? Math.round((hadir / total) * 100) : 100;
     return { hadir, izin, sakit, alpha, total, rate };
-  }, [data]);
+  }, [attendance]);
 
   const filteredGrades = useMemo(() => {
-    if (!data) return [];
-    return data.grades.filter((g) => {
+    return grades.filter((g) => {
       const matchesQuery =
         g.subject.toLowerCase().includes(gradeSearch.toLowerCase()) ||
         g.teacherName.toLowerCase().includes(gradeSearch.toLowerCase());
@@ -492,20 +329,18 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
       if (gradeFilter === 'review') return g.finalScore < g.kkm;
       return true;
     });
-  }, [data, gradeSearch, gradeFilter]);
+  }, [grades, gradeSearch, gradeFilter]);
 
   const daySchedule = useMemo(() => {
-    if (!data) return [];
-    return data.schedule
+    return schedule
       .filter((s) => s.day === selectedDay)
       .sort((a, b) => a.startTime.localeCompare(b.startTime));
-  }, [data, selectedDay]);
+  }, [schedule, selectedDay]);
 
   const filteredAttendance = useMemo(() => {
-    if (!data) return [];
-    if (attendanceFilter === 'all') return data.attendance;
-    return data.attendance.filter((a) => a.status === attendanceFilter);
-  }, [data, attendanceFilter]);
+    if (attendanceFilter === 'all') return attendance;
+    return attendance.filter((a) => a.status === attendanceFilter);
+  }, [attendance, attendanceFilter]);
 
   if (loading) {
     return (
@@ -521,25 +356,27 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
     );
   }
 
-  if (error || !data) {
+  if (!student) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-md w-full text-center space-y-4">
-          <p className="text-sm text-red-700">{error ?? 'Data tidak tersedia.'}</p>
+          <p className="text-sm text-slate-700">
+            Data siswa dengan NIS <span className="font-mono font-semibold">{nis}</span> tidak ditemukan atau telah diperbarui oleh wali kelas.
+          </p>
           <div className="flex items-center justify-center gap-3">
             <button
               type="button"
-              onClick={fetchDashboard}
+              onClick={onSwitchChild}
               className="px-4 py-2 text-xs font-medium bg-blue-700 text-white rounded-lg"
             >
-              Coba Lagi
+              Masukkan NIS Ulang
             </button>
             <button
               type="button"
               onClick={onLogout}
               className="px-4 py-2 text-xs font-medium bg-slate-100 text-slate-700 rounded-lg"
             >
-              Kembali ke Login
+              Keluar
             </button>
           </div>
         </div>
@@ -547,29 +384,15 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
     );
   }
 
-  const {
-    student,
-    learningScores,
-    raporPublished,
-    raporPublishedAt,
-    grades,
-    progressHistory,
-    attendance,
-    messages,
-    notifications,
-  } = data;
-
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
             RaporKu
           </span>
 
-          {/* Zone 2: Single-line Nav Links */}
           <nav
             className="hidden md:flex items-center gap-6 text-sm font-medium h-full"
             aria-label="Navigasi utama orang tua"
@@ -601,7 +424,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
             })}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
           <button
             type="button"
             disabled={!raporPublished}
@@ -677,7 +499,7 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
             <span>Wali Kelas: {student.homeroomTeacher}</span>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0 relative">
+          <div className="flex items-center gap-2 shrink-0 relative">
             <button
               type="button"
               onClick={() => setNotifOpen((prev) => !prev)}
@@ -694,6 +516,16 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
 
             <button
               type="button"
+              onClick={onSwitchChild}
+              title="Beralih ke NIS siswa lain"
+              className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Ganti Anak</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onLogout}
               className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
@@ -701,7 +533,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
               <span>Keluar</span>
             </button>
 
-            {/* Notification Popover Drawer */}
             {notifOpen && (
               <div className="absolute right-0 top-10 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-lg z-40 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
@@ -712,7 +543,7 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                     {unreadCount > 0 && (
                       <button
                         type="button"
-                        onClick={markAllNotificationsRead}
+                        onClick={handleMarkAllRead}
                         className="text-xs text-blue-700 hover:underline font-medium"
                       >
                         Tandai semua dibaca
@@ -806,7 +637,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
 
       {/* Main Content Viewport */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-7 space-y-7">
-        {/* Read-only notice */}
         <div className="text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
           <span>
             {student.schoolName} · Akses Orang Tua ({student.parentName}) — Nilai dan absensi dikelola langsung oleh wali kelas.
@@ -820,7 +650,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
         {/* VIEW 1: OVERVIEW */}
         {activeTab === 'overview' && (
           <div className="space-y-7">
-            {/* 4-column KPI strip */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
                 <div className="text-xs text-slate-500">Rata-Rata 10 Nilai Masuk</div>
@@ -870,7 +699,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
               </div>
             </div>
 
-            {/* Subject Score Cards + Homeroom Note & Recent Notifications */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <div className="lg:col-span-7">
                 <SubjectScoreCards
@@ -886,7 +714,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
               </div>
 
               <div className="lg:col-span-5 space-y-6">
-                {/* Homeroom Teacher Note */}
                 <section className="bg-white border border-slate-200 rounded-xl p-6">
                   <div className="flex items-center justify-between gap-3">
                     <h3 className="text-base font-semibold text-slate-900">
@@ -909,7 +736,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                   </div>
                 </section>
 
-                {/* Latest Notifications */}
                 <section className="bg-white border border-slate-200 rounded-xl p-6">
                   <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
                     <h3 className="text-base font-semibold text-slate-900">
@@ -918,7 +744,7 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                     {unreadCount > 0 && (
                       <button
                         type="button"
-                        onClick={markAllNotificationsRead}
+                        onClick={handleMarkAllRead}
                         className="text-xs text-blue-700 hover:underline"
                       >
                         Tandai dibaca
@@ -926,17 +752,23 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                     )}
                   </div>
                   <div className="divide-y divide-slate-100">
-                    {notifications.slice(0, 4).map((n) => (
-                      <div key={n.id} className="py-3 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-slate-900">{n.title}</span>
-                          <span className="text-slate-400 font-mono tabular-nums shrink-0">
-                            {formatDateTimeId(n.createdAt)}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-slate-600">{n.message}</p>
+                    {notifications.length === 0 ? (
+                      <div className="py-6 text-center text-xs text-slate-500">
+                        Belum ada aktivitas terbaru.
                       </div>
-                    ))}
+                    ) : (
+                      notifications.slice(0, 4).map((n) => (
+                        <div key={n.id} className="py-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-slate-900">{n.title}</span>
+                            <span className="text-slate-400 font-mono tabular-nums shrink-0">
+                              {formatDateTimeId(n.createdAt)}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-slate-600">{n.message}</p>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </section>
               </div>
@@ -1239,7 +1071,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
         {/* VIEW 4: SCHEDULE & ATTENDANCE */}
         {activeTab === 'schedule' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Daily Class Schedule */}
             <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6">
               <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-100">
                 <div>
@@ -1282,9 +1113,7 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                       className="py-3.5 flex items-start justify-between gap-4"
                     >
                       <div>
-                        <div className="text-sm font-medium text-slate-900">
-                          {item.subject}
-                        </div>
+                        <div className="text-sm font-medium text-slate-900">{item.subject}</div>
                         <div className="mt-0.5 text-xs text-slate-500">
                           {item.teacher} · {item.room}
                         </div>
@@ -1298,7 +1127,6 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
               </div>
             </section>
 
-            {/* Daily Attendance Tracker */}
             <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-slate-100">
                 <div>
@@ -1408,9 +1236,7 @@ export function ParentDashboard({ token, onLogout }: ParentDashboardProps) {
                     return (
                       <div
                         key={m.id}
-                        className={`flex flex-col ${
-                          isParent ? 'items-end' : 'items-start'
-                        }`}
+                        className={`flex flex-col ${isParent ? 'items-end' : 'items-start'}`}
                       >
                         <div className="text-[11px] text-slate-500 mb-1 flex items-center gap-1.5">
                           <span className="font-medium text-slate-700">{m.senderName}</span>

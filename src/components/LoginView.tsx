@@ -1,22 +1,20 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, Calendar, Lock, ShieldCheck, UserCheck } from 'lucide-react';
-
-export interface ParentAuthResult {
-  token: string;
-  role: 'parent';
-  nis: string;
-  parentName: string;
-  studentName: string;
-}
-
-export interface TeacherAuthResult {
-  token: string;
-  role: 'teacher';
-}
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import { BookOpen, Calendar, LogIn, LogOut, ShieldCheck, UserCheck } from 'lucide-react';
+import { auth, googleProvider } from '../firebase';
+import {
+  DEFAULT_SCHOOL_SETTINGS,
+  TEACHER_ADMIN_EMAIL,
+  checkIsTeacherUser,
+  subscribeSchoolSettings,
+  verifyAndLinkChild,
+} from '../services/firestoreSchool';
 
 interface LoginViewProps {
-  onParentLogin: (result: ParentAuthResult) => void;
-  onTeacherLogin: (result: TeacherAuthResult) => void;
+  user: User | null;
+  onParentLinked: (nis: string) => void;
+  onTeacherAuthenticated: (user: User) => void;
+  onLogout: () => Promise<void>;
 }
 
 const SAMPLE_PARENTS = [
@@ -40,14 +38,15 @@ const SAMPLE_PARENTS = [
   },
 ];
 
-export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
+export function LoginView({
+  user,
+  onParentLinked,
+  onTeacherAuthenticated,
+  onLogout,
+}: LoginViewProps) {
   const [mode, setMode] = useState<'parent' | 'teacher'>('parent');
   const [imgFailed, setImgFailed] = useState(false);
-  const [schoolSettings, setSchoolSettings] = useState({
-    schoolName: 'SDN 2 Barukan',
-    academicYear: '2026/2027',
-    heroImageUrl: '/src/assets/images/hero_school_portal_1796806861476.jpg',
-  });
+  const [schoolSettings, setSchoolSettings] = useState(DEFAULT_SCHOOL_SETTINGS);
 
   // Parent state
   const [nis, setNis] = useState('');
@@ -56,62 +55,39 @@ export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
   const [parentLoading, setParentLoading] = useState(false);
 
   // Teacher state
-  const [teacherStatus, setTeacherStatus] = useState<{
-    configured: boolean;
-    source: 'env' | 'claimed' | 'unclaimed';
-  } | null>(null);
-  const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
   const [teacherError, setTeacherError] = useState<string | null>(null);
   const [teacherLoading, setTeacherLoading] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    fetch('/api/school-settings')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (
-          active &&
-          data &&
-          typeof data.schoolName === 'string' &&
-          typeof data.heroImageUrl === 'string'
-        ) {
-          setSchoolSettings({
-            schoolName: data.schoolName,
-            academicYear:
-              typeof data.academicYear === 'string' ? data.academicYear : '2026/2027',
-            heroImageUrl: data.heroImageUrl,
-          });
-          setImgFailed(false);
-        }
-      })
-      .catch(() => {
-        // Keep default fallback
-      });
-    return () => {
-      active = false;
-    };
+    const unsubscribe = subscribeSchoolSettings((next) => {
+      setSchoolSettings(next);
+      setImgFailed(false);
+    });
+    return unsubscribe;
   }, []);
 
-  useEffect(() => {
-    if (mode !== 'teacher') return;
-    let active = true;
-    fetch('/api/auth/teacher-status')
-      .then((res) => res.json())
-      .then((data) => {
-        if (active) setTeacherStatus(data);
-      })
-      .catch(() => {
-        if (active) setTeacherError('Gagal memeriksa status akses wali kelas.');
-      });
-    return () => {
-      active = false;
-    };
-  }, [mode]);
+  async function handleGoogleSignInForParent() {
+    setParentError(null);
+    setParentLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!msg.includes('popup-closed-by-user')) {
+        setParentError('Gagal masuk dengan akun Google. Pastikan pop-up diizinkan.');
+      }
+    } finally {
+      setParentLoading(false);
+    }
+  }
 
   async function handleParentSubmit(e: React.FormEvent) {
     e.preventDefault();
     setParentError(null);
+    if (!user) {
+      await handleGoogleSignInForParent();
+      return;
+    }
     if (!nis.trim() || !birthDate.trim()) {
       setParentError('Mohon isi NIS dan tanggal lahir anak.');
       return;
@@ -119,61 +95,46 @@ export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
 
     setParentLoading(true);
     try {
-      const res = await fetch('/api/auth/parent-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nis: nis.trim(), birthDate: birthDate.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setParentError(data.error || 'Gagal masuk. Periksa kembali NIS dan tanggal lahir.');
-        return;
-      }
-      onParentLogin(data as ParentAuthResult);
-    } catch {
-      setParentError('Tidak dapat terhubung ke server sekolah.');
+      const linkedNis = await verifyAndLinkChild(user.uid, nis.trim(), birthDate.trim());
+      onParentLinked(linkedNis);
+    } catch (err) {
+      setParentError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memverifikasi NIS dan tanggal lahir anak.',
+      );
     } finally {
       setParentLoading(false);
     }
   }
 
-  async function handleTeacherSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleTeacherGoogleLogin() {
     setTeacherError(null);
-
-    if (!passcode.trim()) {
-      setTeacherError('Masukkan kode akses wali kelas.');
-      return;
-    }
-
-    const isSetup = teacherStatus?.source === 'unclaimed';
-    if (isSetup) {
-      if (passcode.trim().length < 6) {
-        setTeacherError('Kode akses minimal 6 karakter.');
-        return;
-      }
-      if (passcode.trim() !== confirmPasscode.trim()) {
-        setTeacherError('Konfirmasi kode akses tidak cocok.');
-        return;
-      }
-    }
-
     setTeacherLoading(true);
     try {
-      const endpoint = isSetup ? '/api/auth/teacher-setup' : '/api/auth/teacher-login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcode.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setTeacherError(data.error || 'Kode akses ditolak.');
+      if (user) {
+        const alreadyTeacher = await checkIsTeacherUser(user);
+        if (alreadyTeacher) {
+          onTeacherAuthenticated(user);
+          return;
+        }
+        await signOut(auth);
+      }
+
+      const cred = await signInWithPopup(auth, googleProvider);
+      const isTeacher = await checkIsTeacherUser(cred.user);
+      if (!isTeacher) {
+        setTeacherError(
+          `Akun Google ${cred.user.email ?? ''} belum terdaftar sebagai Wali Kelas. Gunakan akun guru (${TEACHER_ADMIN_EMAIL}).`,
+        );
         return;
       }
-      onTeacherLogin(data as TeacherAuthResult);
-    } catch {
-      setTeacherError('Tidak dapat terhubung ke server sekolah.');
+      onTeacherAuthenticated(cred.user);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (!msg.includes('popup-closed-by-user')) {
+        setTeacherError('Gagal masuk ke portal wali kelas melalui Google.');
+      }
     } finally {
       setTeacherLoading(false);
     }
@@ -301,141 +262,152 @@ export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
                   Masuk ke Rapor Anak
                 </h2>
                 <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                  Masukkan Nomor Induk Siswa (NIS) dan tanggal lahir anak untuk membuka laporan nilai dan kehadiran.
+                  {user
+                    ? 'Akun Google Anda terhubung. Masukkan NIS dan tanggal lahir anak untuk membuka laporan nilai.'
+                    : 'Masuk dengan akun Google Anda, lalu verifikasi menggunakan NIS dan tanggal lahir anak.'}
                 </p>
 
-                <form onSubmit={handleParentSubmit} className="mt-6 space-y-4">
-                  <div>
-                    <label
-                      htmlFor="nis-input"
-                      className="block text-xs font-medium text-slate-700 mb-1.5"
-                    >
-                      Nomor Induk Siswa (NIS)
-                    </label>
-                    <input
-                      id="nis-input"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      value={nis}
-                      onChange={(e) => setNis(e.target.value)}
-                      placeholder="Contoh: 2024001"
-                      className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="dob-input"
-                      className="block text-xs font-medium text-slate-700 mb-1.5"
-                    >
-                      Tanggal Lahir Anak
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="dob-input"
-                        type="date"
-                        value={birthDate}
-                        onChange={(e) => setBirthDate(e.target.value)}
-                        className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
-                    </div>
-                  </div>
-
-                  {parentError && (
-                    <div
-                      role="alert"
-                      className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
-                    >
-                      {parentError}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={parentLoading}
-                    className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2"
-                  >
-                    <UserCheck className="w-4 h-4" />
-                    <span>{parentLoading ? 'Memverifikasi...' : 'Buka Rapor Digital'}</span>
-                  </button>
-                </form>
-
-                {/* Helpful sample presets for quick demo */}
-                <div className="mt-6 pt-5 border-t border-slate-100">
-                  <div className="text-xs font-medium text-slate-500 mb-2.5">
-                    Data Contoh Siswa (Klik untuk mengisi cepat):
-                  </div>
-                  <div className="space-y-1.5">
-                    {SAMPLE_PARENTS.map((item) => (
-                      <button
-                        key={item.nis}
-                        type="button"
-                        onClick={() => {
-                          setNis(item.nis);
-                          setBirthDate(item.birthDate);
-                          setParentError(null);
-                        }}
-                        className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 transition-colors flex items-center justify-between gap-3 text-xs"
+                {!user ? (
+                  <div className="mt-6 space-y-4">
+                    {parentError && (
+                      <div
+                        role="alert"
+                        className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
                       >
-                        <span className="font-medium text-slate-800 truncate">
-                          {item.name} · {item.className}
-                        </span>
-                        <span className="font-mono tabular-nums text-slate-500 shrink-0">
-                          {item.nis} / {item.birthDate}
-                        </span>
-                      </button>
-                    ))}
+                        {parentError}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      disabled={parentLoading}
+                      onClick={handleGoogleSignInForParent}
+                      className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2"
+                    >
+                      <LogIn className="w-4 h-4" />
+                      <span>
+                        {parentLoading
+                          ? 'Menghubungkan...'
+                          : 'Masuk dengan Google (Orang Tua)'}
+                      </span>
+                    </button>
+                    <p className="text-xs text-slate-500 leading-relaxed">
+                      Data siswa terverifikasi ganda dengan akun Google dan kombinasi NIS serta tanggal lahir anak.
+                    </p>
                   </div>
-                </div>
+                ) : (
+                  <>
+                    <div className="mt-4 px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-700 truncate">
+                        Masuk sebagai <strong className="text-slate-900">{user.email}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onLogout}
+                        className="text-slate-500 hover:text-slate-900 inline-flex items-center gap-1 shrink-0 font-medium"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Ganti Akun</span>
+                      </button>
+                    </div>
+
+                    <form onSubmit={handleParentSubmit} className="mt-5 space-y-4">
+                      <div>
+                        <label
+                          htmlFor="nis-input"
+                          className="block text-xs font-medium text-slate-700 mb-1.5"
+                        >
+                          Nomor Induk Siswa (NIS)
+                        </label>
+                        <input
+                          id="nis-input"
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          value={nis}
+                          onChange={(e) => setNis(e.target.value)}
+                          placeholder="Contoh: 2024001"
+                          className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="dob-input"
+                          className="block text-xs font-medium text-slate-700 mb-1.5"
+                        >
+                          Tanggal Lahir Anak
+                        </label>
+                        <input
+                          id="dob-input"
+                          type="date"
+                          value={birthDate}
+                          onChange={(e) => setBirthDate(e.target.value)}
+                          className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                        />
+                      </div>
+
+                      {parentError && (
+                        <div
+                          role="alert"
+                          className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
+                        >
+                          {parentError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={parentLoading}
+                        className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2"
+                      >
+                        <UserCheck className="w-4 h-4" />
+                        <span>{parentLoading ? 'Memverifikasi...' : 'Buka Rapor Digital'}</span>
+                      </button>
+                    </form>
+
+                    {/* Helpful sample presets for quick demo */}
+                    <div className="mt-6 pt-5 border-t border-slate-100">
+                      <div className="text-xs font-medium text-slate-500 mb-2.5">
+                        Data Contoh Siswa (Klik untuk mengisi cepat):
+                      </div>
+                      <div className="space-y-1.5">
+                        {SAMPLE_PARENTS.map((item) => (
+                          <button
+                            key={item.nis}
+                            type="button"
+                            onClick={() => {
+                              setNis(item.nis);
+                              setBirthDate(item.birthDate);
+                              setParentError(null);
+                            }}
+                            className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-300 hover:bg-blue-50/40 transition-colors flex items-center justify-between gap-3 text-xs"
+                          >
+                            <span className="font-medium text-slate-800 truncate">
+                              {item.name} · {item.className}
+                            </span>
+                            <span className="font-mono tabular-nums text-slate-500 shrink-0">
+                              {item.nis} / {item.birthDate}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div>
                 <h2 className="font-display text-xl font-semibold text-slate-900">
-                  {teacherStatus?.source === 'unclaimed'
-                    ? 'Buat Kode Akses Wali Kelas'
-                    : 'Portal Wali Kelas'}
+                  Portal Wali Kelas 6
                 </h2>
                 <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                  {teacherStatus?.source === 'unclaimed'
-                    ? 'Pengaturan awal: buat kode akses wali kelas untuk mengelola nilai, absensi harian, jadwal, dan pesan orang tua.'
-                    : 'Masuk untuk menginput nilai rapor, mencatat absensi harian, dan membalas pesan orang tua secara real-time.'}
+                  Masuk dengan akun Google Wali Kelas ({TEACHER_ADMIN_EMAIL}) untuk mengelola data siswa, nilai pembelajaran, absensi harian, dan publikasi rapor.
                 </p>
 
-                <form onSubmit={handleTeacherSubmit} className="mt-6 space-y-4">
-                  <div>
-                    <label
-                      htmlFor="teacher-passcode"
-                      className="block text-xs font-medium text-slate-700 mb-1.5"
-                    >
-                      Kode Akses Wali Kelas
-                    </label>
-                    <input
-                      id="teacher-passcode"
-                      type="password"
-                      value={passcode}
-                      onChange={(e) => setPasscode(e.target.value)}
-                      placeholder="Minimal 6 karakter"
-                      className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                    />
-                  </div>
-
-                  {teacherStatus?.source === 'unclaimed' && (
-                    <div>
-                      <label
-                        htmlFor="teacher-passcode-confirm"
-                        className="block text-xs font-medium text-slate-700 mb-1.5"
-                      >
-                        Konfirmasi Kode Akses
-                      </label>
-                      <input
-                        id="teacher-passcode-confirm"
-                        type="password"
-                        value={confirmPasscode}
-                        onChange={(e) => setConfirmPasscode(e.target.value)}
-                        placeholder="Ulangi kode akses"
-                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
+                <div className="mt-6 space-y-4">
+                  {user && (
+                    <div className="px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                      Akun aktif saat ini: <strong className="text-slate-900">{user.email}</strong>
                     </div>
                   )}
 
@@ -449,25 +421,26 @@ export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
                   )}
 
                   <button
-                    type="submit"
-                    disabled={teacherLoading || teacherStatus === null}
+                    type="button"
+                    disabled={teacherLoading}
+                    onClick={handleTeacherGoogleLogin}
                     className="w-full py-2.5 px-4 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg transition-colors flex items-center justify-center gap-2"
                   >
-                    <Lock className="w-4 h-4" />
+                    <LogIn className="w-4 h-4" />
                     <span>
                       {teacherLoading
-                        ? 'Memproses...'
-                        : teacherStatus?.source === 'unclaimed'
-                        ? 'Simpan & Masuk Portal Wali Kelas'
-                        : 'Masuk sebagai Wali Kelas'}
+                        ? 'Memeriksa Akses Guru...'
+                        : user
+                        ? 'Masuk / Ganti Akun Google Wali Kelas'
+                        : 'Masuk dengan Google (Wali Kelas)'}
                     </span>
                   </button>
-                </form>
+                </div>
 
                 <div className="mt-6 pt-5 border-t border-slate-100 flex items-start gap-2.5 text-xs text-slate-500">
                   <ShieldCheck className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
                   <span>
-                    Perubahan nilai dan absensi dari wali kelas otomatis mengirim notifikasi real-time ke akun orang tua terkait.
+                    Perubahan nilai dan absensi dari wali kelas otomatis tersinkron real-time ke Firebase Firestore dan akun orang tua terkait.
                   </span>
                 </div>
               </div>
@@ -479,7 +452,7 @@ export function LoginView({ onParentLogin, onTeacherLogin }: LoginViewProps) {
               <Calendar className="w-3.5 h-3.5" />
               <span>Semester Ganjil · Tahun Pelajaran {schoolSettings.academicYear}</span>
             </span>
-            <span>Akses Terverifikasi NIS</span>
+            <span>Cloud Firestore</span>
           </div>
         </section>
       </main>

@@ -1,0 +1,660 @@
+{
+  "entities": {
+    "SchoolSettings": {
+      "title": "SchoolSettings",
+      "description": "Public school branding and academic year metadata managed by the homeroom teacher.",
+      "type": "object",
+      "properties": {
+        "schoolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the school (e.g., SDN 2 Barukan)."
+        },
+        "academicYear": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "description": "Active academic year string (e.g., 2026/2027)."
+        },
+        "heroImageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Relative or HTTPS URL of the login page hero image (never base64)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["schoolName", "academicYear", "heroImageUrl", "updatedAt"]
+    },
+    "SeedMeta": {
+      "title": "SeedMeta",
+      "description": "One-time sentinel document tracking explicit teacher sample data seeding.",
+      "type": "object",
+      "properties": {
+        "seeded": {
+          "type": "boolean",
+          "description": "True once initial sample data has been seeded."
+        },
+        "seededBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "UID of the teacher who triggered initial seeding."
+        },
+        "seededAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when seeding occurred."
+        }
+      },
+      "required": ["seeded", "seededBy", "seededAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized homeroom teacher / school admin record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "StudentClaimEntry": {
+      "title": "StudentClaimEntry",
+      "description": "Unenumerable SHA-256(nis|birthDate) lookup document mapping a valid credential pair to a student NIS.",
+      "type": "object",
+      "properties": {
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["nis", "createdAt"]
+    },
+    "ParentLink": {
+      "title": "ParentLink",
+      "description": "Verified link binding a parent Firebase Auth UID to a specific student NIS via studentClaimIndex.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimKey": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "linkedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "nis", "claimKey", "linkedAt"]
+    },
+    "StudentRecord": {
+      "title": "StudentRecord",
+      "description": "Grade 6 student master record containing PII, homeroom notes, and rapor publication status.",
+      "type": "object",
+      "properties": {
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "birthDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "semester": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "academicYear": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "homeroomTeacher": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "homeroomNote": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1200
+        },
+        "parentName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "raporPublished": {
+          "type": "boolean"
+        },
+        "raporPublishedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when rapor was published, or null when unpublished."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "nis",
+        "name",
+        "birthDate",
+        "className",
+        "semester",
+        "academicYear",
+        "schoolName",
+        "homeroomTeacher",
+        "homeroomNote",
+        "parentName",
+        "raporPublished",
+        "raporPublishedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LearningScoreEntry": {
+      "title": "LearningScoreEntry",
+      "description": "Classroom learning assessment score (parent view capped at latest 10 entries).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "assessmentType": {
+          "type": "string",
+          "enum": ["Tugas", "Ulangan Harian", "Kuis", "Praktik", "Proyek"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "score": {
+          "type": "number"
+        },
+        "kkm": {
+          "type": "number"
+        },
+        "teacherName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "nis",
+        "subject",
+        "assessmentType",
+        "title",
+        "score",
+        "kkm",
+        "teacherName",
+        "note",
+        "date",
+        "createdAt"
+      ]
+    },
+    "SubjectGrade": {
+      "title": "SubjectGrade",
+      "description": "Official semester report card subject grade. Readable by parents ONLY when parent student document has raporPublished == true.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "teacherName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "kkm": {
+          "type": "number"
+        },
+        "tugas": {
+          "type": "number"
+        },
+        "uh": {
+          "type": "number"
+        },
+        "uts": {
+          "type": "number"
+        },
+        "uas": {
+          "type": "number"
+        },
+        "finalScore": {
+          "type": "number"
+        },
+        "predicate": {
+          "type": "string",
+          "enum": ["A", "B", "C", "D"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "nis",
+        "subject",
+        "teacherName",
+        "kkm",
+        "tugas",
+        "uh",
+        "uts",
+        "uas",
+        "finalScore",
+        "predicate",
+        "description",
+        "updatedAt"
+      ]
+    },
+    "LearningProgressPoint": {
+      "title": "LearningProgressPoint",
+      "description": "Historical monthly or current learning average data point for student trend chart.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "averageScore": {
+          "type": "number"
+        },
+        "recordedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "nis", "label", "averageScore", "recordedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily attendance log entry for a student keyed by date (YYYY-MM-DD).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Hadir", "Izin", "Sakit", "Alpha"]
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "recordedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "nis", "date", "status", "note", "recordedBy", "updatedAt"]
+    },
+    "ScheduleItem": {
+      "title": "ScheduleItem",
+      "description": "Class timetable slot for Grade 6.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "className": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "day": {
+          "type": "string",
+          "enum": ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu"]
+        },
+        "startTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "endTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "teacher": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "className",
+        "day",
+        "startTime",
+        "endTime",
+        "subject",
+        "teacher",
+        "room",
+        "createdAt"
+      ]
+    },
+    "ParentTeacherMessage": {
+      "title": "ParentTeacherMessage",
+      "description": "Real-time communication message between parent and homeroom teacher for a student.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderRole": {
+          "type": "string",
+          "enum": ["parent", "teacher"]
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Masukan", "Pertanyaan Nilai", "Izin / Absensi", "Konsultasi"]
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "nis",
+        "senderRole",
+        "senderName",
+        "senderUid",
+        "category",
+        "content",
+        "createdAt"
+      ]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Student-scoped activity notification triggered by teacher actions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nis": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["grade", "attendance", "message", "note", "rapor"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "read": {
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "nis", "type", "title", "message", "createdAt", "read"]
+    }
+  },
+  "firestore": {
+    "/settings/school": {
+      "schema": { "$ref": "#/entities/SchoolSettings" },
+      "description": "Public school name, academic year, and hero image URL."
+    },
+    "/settings/seedMeta": {
+      "schema": { "$ref": "#/entities/SeedMeta" },
+      "description": "Sentinel tracking one-time explicit demo data seeding."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Homeroom teacher / admin UID registry."
+    },
+    "/studentClaimIndex/{claimKey}": {
+      "schema": { "$ref": "#/entities/StudentClaimEntry" },
+      "description": "SHA-256(nis|birthDate) lookup index for parent child verification."
+    },
+    "/parentLinks/{uid}": {
+      "schema": { "$ref": "#/entities/ParentLink" },
+      "description": "Verified mapping from parent Auth UID to linked student NIS."
+    },
+    "/students/{nis}": {
+      "schema": { "$ref": "#/entities/StudentRecord" },
+      "description": "Student master profiles keyed by NIS."
+    },
+    "/students/{nis}/learningScores/{scoreId}": {
+      "schema": { "$ref": "#/entities/LearningScoreEntry" },
+      "description": "Classroom learning scores (parents query latest 10)."
+    },
+    "/students/{nis}/grades/{gradeId}": {
+      "schema": { "$ref": "#/entities/SubjectGrade" },
+      "description": "Official semester rapor grades (gated by raporPublished == true for parents)."
+    },
+    "/students/{nis}/progress/{pointId}": {
+      "schema": { "$ref": "#/entities/LearningProgressPoint" },
+      "description": "Student learning average trend points."
+    },
+    "/students/{nis}/attendance/{attId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily attendance records keyed by YYYY-MM-DD."
+    },
+    "/students/{nis}/messages/{msgId}": {
+      "schema": { "$ref": "#/entities/ParentTeacherMessage" },
+      "description": "Parent-teacher messages for a student."
+    },
+    "/students/{nis}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Notifications for a student's parent."
+    },
+    "/schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduleItem" },
+      "description": "Class timetable entries."
+    }
+  }
+}

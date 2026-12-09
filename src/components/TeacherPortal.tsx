@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   CheckCircle2,
+  Database,
   Eye,
   EyeOff,
   ImagePlus,
@@ -13,6 +15,38 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import {
+  DEFAULT_HERO_IMAGE_URL,
+  DEFAULT_SCHOOL_SETTINGS,
+  MAX_STUDENTS_PER_CLASS,
+  addScheduleSlot,
+  bulkToggleRaporPublish,
+  createStudentRecord,
+  deleteLearningScore,
+  deleteScheduleSlot,
+  deleteStudentRecord,
+  deleteSubjectGrade,
+  fetchClassAttendanceForDate,
+  fetchClassGradesForSubject,
+  saveBulkAttendance,
+  saveBulkLearningScores,
+  saveBulkSubjectGrades,
+  saveHomeroomNote,
+  saveSingleAttendance,
+  saveSingleLearningScore,
+  saveSingleSubjectGrade,
+  seedInitialSchoolData,
+  sendTeacherReply,
+  subscribeAllSchedules,
+  subscribeAllStudents,
+  subscribeAttendance,
+  subscribeGrades,
+  subscribeLearningScores,
+  subscribeMessages,
+  subscribeSchoolSettings,
+  toggleStudentRaporPublish,
+  updateSchoolSettings,
+} from '../services/firestoreSchool';
 import type {
   AttendanceRecord,
   AttendanceStatus,
@@ -41,8 +75,8 @@ interface TeacherOverviewPayload {
 }
 
 interface TeacherPortalProps {
-  token: string;
-  onLogout: () => void;
+  user: User;
+  onLogout: () => Promise<void>;
 }
 
 const DAYS: DayOfWeek[] = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
@@ -96,13 +130,25 @@ const SD_GRADE_6_SUBJECTS = [
 
 const ATTENDANCE_STATUS_OPTIONS: AttendanceStatus[] = ['Hadir', 'Izin', 'Sakit', 'Alpha'];
 
-export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
-  const [data, setData] = useState<TeacherOverviewPayload | null>(null);
+export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
+  const [data, setData] = useState<TeacherOverviewPayload>({
+    schoolSettings: DEFAULT_SCHOOL_SETTINGS,
+    maxStudentsPerClass: MAX_STUDENTS_PER_CLASS,
+    students: [],
+    learningScores: [],
+    grades: [],
+    attendance: [],
+    schedule: [],
+    messages: [],
+  });
   const [loading, setLoading] = useState(true);
+  const [seedingSample, setSeedingSample] = useState(false);
   const [activeTab, setActiveTab] = useState<TeacherTab>('grades');
   const [selectedNis, setSelectedNis] = useState<string>('');
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const seenParentMsgIdsRef = useRef<Set<string>>(new Set());
+  const initialMsgLoadedRef = useRef(false);
 
   // Add Student Modal
   const [showAddStudent, setShowAddStudent] = useState(false);
@@ -242,42 +288,52 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     }, 4500);
   }, []);
 
-  const fetchOverview = useCallback(async () => {
-    try {
-      const res = await fetch('/api/teacher/overview', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.status === 401 || res.status === 403) {
-        onLogout();
-        return;
-      }
-      const payload = (await res.json()) as TeacherOverviewPayload;
-      setData(payload);
-      if (payload.schoolSettings?.schoolName) {
-        setSchoolNameDraft(payload.schoolSettings.schoolName);
-      }
-      if (payload.schoolSettings?.academicYear) {
-        setAcademicYearDraft(payload.schoolSettings.academicYear);
-      }
-      setSelectedNis((prev) =>
-        prev && payload.students.some((s) => s.nis === prev)
-          ? prev
-          : payload.students[0]?.nis ?? '',
-      );
-    } catch {
-      setErrorBanner('Gagal memuat data wali kelas.');
-    } finally {
-      setLoading(false);
-    }
-  }, [token, onLogout]);
-
+  // Core teacher Firestore subscriptions (schoolSettings, students, schedules)
   useEffect(() => {
-    fetchOverview();
-  }, [fetchOverview]);
+    if (!user?.uid) return;
+    let mounted = true;
+    let studentsReady = false;
+
+    const unsubSettings = subscribeSchoolSettings((nextSettings) => {
+      if (!mounted) return;
+      setData((prev) => ({ ...prev, schoolSettings: nextSettings }));
+      setSchoolNameDraft(nextSettings.schoolName);
+      setAcademicYearDraft(nextSettings.academicYear);
+    });
+
+    const unsubStudents = subscribeAllStudents((studentsList) => {
+      if (!mounted) return;
+      studentsReady = true;
+      setData((prev) => ({ ...prev, students: studentsList }));
+      setSelectedNis((prev) =>
+        prev && studentsList.some((s) => s.nis === prev)
+          ? prev
+          : studentsList[0]?.nis ?? '',
+      );
+      setLoading(false);
+    });
+
+    const unsubSchedules = subscribeAllSchedules((scheduleList) => {
+      if (!mounted) return;
+      setData((prev) => ({ ...prev, schedule: scheduleList }));
+    });
+
+    const fallbackTimer = window.setTimeout(() => {
+      if (mounted && !studentsReady) setLoading(false);
+    }, 3000);
+
+    return () => {
+      mounted = false;
+      window.clearTimeout(fallbackTimer);
+      unsubSettings();
+      unsubStudents();
+      unsubSchedules();
+    };
+  }, [user?.uid]);
 
   const currentStudent = useMemo(
-    () => data?.students.find((s) => s.nis === selectedNis) ?? null,
-    [data?.students, selectedNis],
+    () => data.students.find((s) => s.nis === selectedNis) ?? null,
+    [data.students, selectedNis],
   );
 
   useEffect(() => {
@@ -286,52 +342,61 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     }
   }, [currentStudent]);
 
-  // Real-time WebSocket listener for incoming parent messages
+  // Selected student's live Firestore subcollections
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let isDisposed = false;
-    let reconnectTimer: number | null = null;
+    if (!user?.uid || !selectedNis) {
+      setData((prev) => ({
+        ...prev,
+        learningScores: [],
+        messages: [],
+      }));
+      return;
+    }
 
-    const connect = () => {
-      if (isDisposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-      ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'auth', token }));
-      };
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type: string;
-            message?: ParentTeacherMessage;
-          };
-          if (msg.type === 'message:new' && msg.message) {
-            const incoming = msg.message;
-            setData((prev) => {
-              if (!prev) return prev;
-              if (prev.messages.some((m) => m.id === incoming.id)) return prev;
-              return { ...prev, messages: [...prev.messages, incoming] };
-            });
-            if (incoming.senderRole === 'parent') {
-              flashSuccess(`Pesan baru masuk dari ${incoming.senderName}.`);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      };
-      ws.onclose = () => {
-        if (!isDisposed) reconnectTimer = window.setTimeout(connect, 2500);
-      };
-    };
+    initialMsgLoadedRef.current = false;
+    seenParentMsgIdsRef.current = new Set();
 
-    connect();
+    const unsubScores = subscribeLearningScores(selectedNis, 40, (list) => {
+      setData((prev) => ({ ...prev, learningScores: list }));
+    });
+
+    const unsubGrades = subscribeGrades(selectedNis, (studentGrades) => {
+      setData((prev) => {
+        const others = prev.grades.filter((g) => g.nis !== selectedNis);
+        return { ...prev, grades: [...others, ...studentGrades] };
+      });
+    });
+
+    const unsubAtt = subscribeAttendance(selectedNis, (studentAtt) => {
+      setData((prev) => {
+        const others = prev.attendance.filter((a) => a.nis !== selectedNis);
+        return { ...prev, attendance: [...others, ...studentAtt] };
+      });
+    });
+
+    const unsubMsgs = subscribeMessages(selectedNis, (msgs) => {
+      setData((prev) => ({ ...prev, messages: msgs }));
+      if (!initialMsgLoadedRef.current) {
+        initialMsgLoadedRef.current = true;
+        for (const m of msgs) seenParentMsgIdsRef.current.add(m.id);
+        return;
+      }
+      const newestParentMsg = msgs.find(
+        (m) => m.senderRole === 'parent' && !seenParentMsgIdsRef.current.has(m.id),
+      );
+      for (const m of msgs) seenParentMsgIdsRef.current.add(m.id);
+      if (newestParentMsg) {
+        flashSuccess(`Pesan baru masuk dari ${newestParentMsg.senderName}.`);
+      }
+    });
+
     return () => {
-      isDisposed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      ws?.close();
+      unsubScores();
+      unsubGrades();
+      unsubAtt();
+      unsubMsgs();
     };
-  }, [token, flashSuccess]);
+  }, [user?.uid, selectedNis, flashSuccess]);
 
   const activeClassName = currentStudent?.className ?? data?.students[0]?.className ?? '6';
 
@@ -343,9 +408,51 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     [data?.students, activeClassName],
   );
 
+  // Fetch class-wide attendance for the active bulk date
+  useEffect(() => {
+    if (!user?.uid || classStudents.length === 0 || !bulkAttDate) return;
+    let active = true;
+    fetchClassAttendanceForDate(classStudents, bulkAttDate)
+      .then((byNis) => {
+        if (!active) return;
+        setData((prev) => {
+          const otherDates = prev.attendance.filter((a) => a.date !== bulkAttDate);
+          return { ...prev, attendance: [...otherDates, ...Object.values(byNis)] };
+        });
+      })
+      .catch(() => {
+        // Handled by Firestore handler
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.uid, classStudents, bulkAttDate]);
+
+  // Fetch class-wide grades for the active bulk rapor subject
+  useEffect(() => {
+    if (!user?.uid || classStudents.length === 0 || !bulkGradeSubject.trim()) return;
+    let active = true;
+    fetchClassGradesForSubject(classStudents, bulkGradeSubject)
+      .then((byNis) => {
+        if (!active) return;
+        const cleanSubj = bulkGradeSubject.trim().toLowerCase();
+        setData((prev) => {
+          const otherSubjects = prev.grades.filter(
+            (g) => g.subject.toLowerCase() !== cleanSubj,
+          );
+          return { ...prev, grades: [...otherSubjects, ...Object.values(byNis)] };
+        });
+      })
+      .catch(() => {
+        // Handled by Firestore handler
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.uid, classStudents, bulkGradeSubject]);
+
   // Sync bulk attendance rows when date, class students, or saved attendance change
   const syncBulkAttendanceFromSaved = useCallback(() => {
-    if (!data) return;
     const nextRows: Record<string, BulkAttendanceRow> = {};
     for (const s of classStudents) {
       const existing = data.attendance.find(
@@ -356,7 +463,7 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
         : { nis: s.nis, status: 'Hadir', note: 'Tepat waktu' };
     }
     setBulkAttRows(nextRows);
-  }, [data, classStudents, bulkAttDate]);
+  }, [data.attendance, classStudents, bulkAttDate]);
 
   useEffect(() => {
     syncBulkAttendanceFromSaved();
@@ -364,7 +471,6 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
 
   // Sync bulk grade rows when subject or class students change
   const syncBulkGradesFromSaved = useCallback(() => {
-    if (!data) return;
     const cleanSubj = bulkGradeSubject.trim().toLowerCase();
     const nextRows: Record<string, BulkGradeRow> = {};
     for (const s of classStudents) {
@@ -394,7 +500,7 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
           };
     }
     setBulkGradeRows(nextRows);
-  }, [data, classStudents, bulkGradeSubject]);
+  }, [data.grades, classStudents, bulkGradeSubject]);
 
   useEffect(() => {
     syncBulkGradesFromSaved();
@@ -494,6 +600,27 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
       ? 'C'
       : 'D';
 
+  async function handleSeedSampleData() {
+    setSeedingSample(true);
+    setErrorBanner(null);
+    try {
+      const seeded = await seedInitialSchoolData(user.uid);
+      if (seeded) {
+        flashSuccess(
+          'Data contoh Kelas 6 SDN 2 Barukan (3 siswa, nilai, jadwal, absensi) berhasil dimuat ke Firestore.',
+        );
+      } else {
+        flashSuccess('Data contoh sudah pernah dimuat sebelumnya.');
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal memuat data contoh ke Firestore.',
+      );
+    } finally {
+      setSeedingSample(false);
+    }
+  }
+
   async function handleSaveBulkLearningScores(e: React.FormEvent) {
     e.preventDefault();
     if (!learningBulkSubject.trim() || !learningBulkTitle.trim() || !learningBulkTeacher.trim()) {
@@ -520,51 +647,26 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     setSavingBulkLearning(true);
     setErrorBanner(null);
     try {
-      const res = await fetch('/api/teacher/learning-scores/bulk', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          subject: learningBulkSubject.trim(),
-          assessmentType: learningBulkType,
-          title: learningBulkTitle.trim(),
-          kkm: learningBulkKkm,
-          teacherName: learningBulkTeacher.trim(),
-          date: learningBulkDate,
-          defaultNote: learningBulkDefaultNote.trim(),
-          entries,
-        }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal menyimpan nilai pembelajaran kelompok.');
-        return;
-      }
-
-      const savedList = (result.learningScores ?? []) as LearningScoreEntry[];
-      setData((prev) => {
-        if (!prev) return prev;
-        const mapById = new Map((prev.learningScores ?? []).map((l) => [l.id, l]));
-        for (const item of savedList) {
-          mapById.set(item.id, item);
-        }
-        return {
-          ...prev,
-          learningScores: Array.from(mapById.values()).sort((a, b) =>
-            b.createdAt.localeCompare(a.createdAt),
-          ),
-        };
+      const savedCount = await saveBulkLearningScores({
+        subject: learningBulkSubject.trim(),
+        assessmentType: learningBulkType,
+        title: learningBulkTitle.trim(),
+        kkm: learningBulkKkm,
+        teacherName: learningBulkTeacher.trim(),
+        date: learningBulkDate,
+        defaultNote: learningBulkDefaultNote.trim(),
+        entries,
       });
 
       setLearningBulkTitle('');
       setLearningBulkDefaultNote('');
       flashSuccess(
-        `Nilai ${learningBulkType} ${learningBulkSubject.trim()} untuk ${savedList.length} siswa tersimpan & langsung masuk ke daftar 10 nilai terbaru orang tua.`,
+        `Nilai ${learningBulkType} ${learningBulkSubject.trim()} untuk ${savedCount} siswa tersimpan di Firestore & langsung masuk ke daftar 10 nilai terbaru orang tua.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat menyimpan nilai pembelajaran.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan nilai pembelajaran kelompok.',
+      );
     } finally {
       setSavingBulkLearning(false);
     }
@@ -581,35 +683,16 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     setSavingSingleLearning(true);
     setErrorBanner(null);
     try {
-      const res = await fetch('/api/teacher/learning-scores', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          nis: selectedNis,
-          ...learningSingleForm,
-          subject: learningSingleForm.subject.trim(),
-          title: learningSingleForm.title.trim(),
-          teacherName: learningSingleForm.teacherName.trim(),
-          note: learningSingleForm.note.trim(),
-        }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal menyimpan nilai pembelajaran.');
-        return;
-      }
-
-      const created = result.learningScore as LearningScoreEntry;
-      setData((prev) => {
-        if (!prev) return prev;
-        const nextList = [created, ...(prev.learningScores ?? []).filter((l) => l.id !== created.id)];
-        return {
-          ...prev,
-          learningScores: nextList.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-        };
+      await saveSingleLearningScore({
+        nis: selectedNis,
+        subject: learningSingleForm.subject.trim(),
+        assessmentType: learningSingleForm.assessmentType,
+        title: learningSingleForm.title.trim(),
+        score: learningSingleForm.score,
+        kkm: learningSingleForm.kkm,
+        teacherName: learningSingleForm.teacherName.trim(),
+        date: learningSingleForm.date,
+        note: learningSingleForm.note.trim(),
       });
 
       setLearningSingleForm((prev) => ({
@@ -618,68 +701,45 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
         note: '',
       }));
       flashSuccess(
-        `Nilai ${created.assessmentType} ${created.subject} (${created.score}) tersimpan & tampil di akun orang tua.`,
+        `Nilai ${learningSingleForm.assessmentType} ${learningSingleForm.subject.trim()} (${learningSingleForm.score}) tersimpan & tampil di akun orang tua.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat menyimpan nilai pembelajaran.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan nilai pembelajaran.',
+      );
     } finally {
       setSavingSingleLearning(false);
     }
   }
 
   async function handleDeleteLearningScore(id: string) {
-    const res = await fetch(`/api/teacher/learning-scores/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              learningScores: (prev.learningScores ?? []).filter((l) => l.id !== id),
-            }
-          : prev,
-      );
+    if (!selectedNis) return;
+    try {
+      await deleteLearningScore(selectedNis, id);
       flashSuccess('Nilai pembelajaran dihapus.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menghapus nilai pembelajaran.',
+      );
     }
   }
 
   async function handleToggleStudentRaporPublish(nis: string, published: boolean) {
+    const target = data.students.find((s) => s.nis === nis);
+    if (!target) return;
     setPublishingRaporNis(nis);
     setErrorBanner(null);
     try {
-      const res = await fetch(`/api/teacher/students/${nis}/rapor-publish`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ published }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal mengubah status publikasi rapor.');
-        return;
-      }
-      const updatedStudent = result.student as StudentRecord;
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              students: prev.students.map((s) =>
-                s.nis === updatedStudent.nis ? updatedStudent : s,
-              ),
-            }
-          : prev,
-      );
+      await toggleStudentRaporPublish(target, published);
       flashSuccess(
         published
-          ? `Rapor ${updatedStudent.name} berhasil dipublikasikan ke orang tua.`
-          : `Publikasi rapor ${updatedStudent.name} ditarik kembali ke status draf.`,
+          ? `Rapor ${target.name} berhasil dipublikasikan ke orang tua.`
+          : `Publikasi rapor ${target.name} ditarik kembali ke status draf.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat mengubah publikasi rapor.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal mengubah status publikasi rapor.',
+      );
     } finally {
       setPublishingRaporNis(null);
     }
@@ -689,39 +749,16 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     setPublishingBulkRapor(true);
     setErrorBanner(null);
     try {
-      const res = await fetch('/api/teacher/rapor-publish/bulk', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          className: activeClassName,
-          published,
-        }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal memperbarui publikasi rapor massal.');
-        return;
-      }
-      const updatedList = (result.students ?? []) as StudentRecord[];
-      const mapByNis = new Map(updatedList.map((s) => [s.nis, s]));
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              students: prev.students.map((s) => mapByNis.get(s.nis) ?? s),
-            }
-          : prev,
-      );
+      const updatedCount = await bulkToggleRaporPublish(classStudents, published);
       flashSuccess(
         published
-          ? `Rapor ${result.updatedCount} siswa Kelas ${activeClassName} dipublikasikan serentak ke orang tua.`
-          : `Publikasi rapor ${result.updatedCount} siswa Kelas ${activeClassName} ditarik ke status draf.`,
+          ? `Rapor ${updatedCount} siswa Kelas ${activeClassName} dipublikasikan serentak ke orang tua.`
+          : `Publikasi rapor ${updatedCount} siswa Kelas ${activeClassName} ditarik ke status draf.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat mempublikasikan rapor.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal memperbarui publikasi rapor massal.',
+      );
     } finally {
       setPublishingBulkRapor(false);
     }
@@ -729,103 +766,77 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
 
   async function handleSaveGrade(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedNis) return;
-    setErrorBanner(null);
-
-    const res = await fetch('/api/teacher/grades', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        id: editingGradeId ?? undefined,
-        nis: selectedNis,
-        ...gradeForm,
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal menyimpan nilai.');
+    if (!currentStudent) return;
+    if (!gradeForm.subject.trim()) {
+      setErrorBanner('Isi nama mata pelajaran terlebih dahulu.');
       return;
     }
+    setErrorBanner(null);
 
-    const saved = result.grade as SubjectGrade;
-    setData((prev) => {
-      if (!prev) return prev;
-      const exists = prev.grades.some((g) => g.id === saved.id);
-      const nextGrades = exists
-        ? prev.grades.map((g) => (g.id === saved.id ? saved : g))
-        : [...prev.grades, saved];
-      return { ...prev, grades: nextGrades };
-    });
+    try {
+      const { finalScore } = await saveSingleSubjectGrade({
+        gradeId: editingGradeId,
+        student: currentStudent,
+        subject: gradeForm.subject,
+        teacherName: gradeForm.teacherName,
+        kkm: gradeForm.kkm,
+        tugas: gradeForm.tugas,
+        uh: gradeForm.uh,
+        uts: gradeForm.uts,
+        uas: gradeForm.uas,
+        description: gradeForm.description,
+      });
 
-    setEditingGradeId(null);
-    setGradeForm({
-      subject: '',
-      teacherName: 'Ibu Ratna Dewi, S.Pd.',
-      kkm: 75,
-      tugas: 85,
-      uh: 85,
-      uts: 85,
-      uas: 85,
-      description: '',
-    });
-    flashSuccess(
-      currentStudent?.raporPublished
-        ? `Nilai rapor ${saved.subject} (${saved.finalScore}) diperbarui ke tampilan orang tua.`
-        : `Nilai rapor ${saved.subject} (${saved.finalScore}) disimpan sebagai draf (belum dipublikasikan).`,
-    );
+      const savedSubject = gradeForm.subject.trim();
+      setEditingGradeId(null);
+      setGradeForm({
+        subject: '',
+        teacherName: 'Ibu Ratna Dewi, S.Pd.',
+        kkm: 75,
+        tugas: 85,
+        uh: 85,
+        uts: 85,
+        uas: 85,
+        description: '',
+      });
+      flashSuccess(
+        currentStudent.raporPublished
+          ? `Nilai rapor ${savedSubject} (${finalScore}) diperbarui ke tampilan orang tua.`
+          : `Nilai rapor ${savedSubject} (${finalScore}) disimpan sebagai draf (belum dipublikasikan).`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menyimpan nilai rapor.');
+    }
   }
 
   async function handleDeleteGrade(id: string) {
-    const res = await fetch(`/api/teacher/grades/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      setData((prev) =>
-        prev ? { ...prev, grades: prev.grades.filter((g) => g.id !== id) } : prev,
-      );
+    if (!selectedNis) return;
+    try {
+      await deleteSubjectGrade(selectedNis, id);
       flashSuccess('Nilai mata pelajaran rapor dihapus.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menghapus nilai rapor.');
     }
   }
 
   async function handleSaveAttendance(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedNis) return;
+    if (!currentStudent) return;
     setErrorBanner(null);
 
-    const res = await fetch('/api/teacher/attendance', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        nis: selectedNis,
-        ...attForm,
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal mencatat absensi.');
-      return;
+    try {
+      await saveSingleAttendance({
+        student: currentStudent,
+        date: attForm.date,
+        status: attForm.status,
+        note: attForm.note,
+      });
+      flashSuccess(
+        `Absensi tanggal ${attForm.date} (${attForm.status}) tercatat & notifikasi dikirim ke orang tua.`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal mencatat absensi.');
     }
-
-    const saved = result.record as AttendanceRecord;
-    setData((prev) => {
-      if (!prev) return prev;
-      const exists = prev.attendance.some((a) => a.id === saved.id);
-      const nextAtt = exists
-        ? prev.attendance.map((a) => (a.id === saved.id ? saved : a))
-        : [saved, ...prev.attendance];
-      return { ...prev, attendance: nextAtt };
-    });
-
-    flashSuccess(
-      `Absensi tanggal ${saved.date} (${saved.status}) tercatat & notifikasi dikirim ke orang tua.`,
-    );
   }
 
   async function handleSaveBulkGrades(e: React.FormEvent) {
@@ -856,40 +867,32 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     setSavingBulkGrades(true);
     setErrorBanner(null);
     try {
-      const res = await fetch('/api/teacher/grades/bulk', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          subject: bulkGradeSubject.trim(),
-          teacherName: bulkGradeTeacher.trim(),
-          kkm: bulkGradeKkm,
-          defaultDescription: bulkGradeDefaultDesc.trim(),
-          entries,
-        }),
+      const studentsByNis = new Map(classStudents.map((s) => [s.nis, s]));
+      const count = await saveBulkSubjectGrades({
+        subject: bulkGradeSubject.trim(),
+        teacherName: bulkGradeTeacher.trim(),
+        kkm: bulkGradeKkm,
+        defaultDescription: bulkGradeDefaultDesc.trim(),
+        studentsByNis,
+        entries,
       });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal menyimpan nilai kelompok.');
-        return;
-      }
 
-      const savedList = (result.grades ?? []) as SubjectGrade[];
+      const refreshed = await fetchClassGradesForSubject(classStudents, bulkGradeSubject);
+      const cleanSubj = bulkGradeSubject.trim().toLowerCase();
       setData((prev) => {
-        if (!prev) return prev;
-        const mapById = new Map(prev.grades.map((g) => [g.id, g]));
-        for (const g of savedList) {
-          mapById.set(g.id, g);
-        }
-        return { ...prev, grades: Array.from(mapById.values()) };
+        const otherSubjects = prev.grades.filter(
+          (g) => g.subject.toLowerCase() !== cleanSubj,
+        );
+        return { ...prev, grades: [...otherSubjects, ...Object.values(refreshed)] };
       });
+
       flashSuccess(
-        `Nilai rapor ${bulkGradeSubject.trim()} untuk ${savedList.length} siswa tersimpan. Klik "Publish Rapor" bila siap ditampilkan ke orang tua.`,
+        `Nilai rapor ${bulkGradeSubject.trim()} untuk ${count} siswa tersimpan. Klik "Publish Rapor" bila siap ditampilkan ke orang tua.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat menyimpan nilai kelompok.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan nilai kelompok.',
+      );
     } finally {
       setSavingBulkGrades(false);
     }
@@ -911,43 +914,24 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
         };
       });
 
-      const res = await fetch('/api/teacher/attendance/bulk', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          date: bulkAttDate,
-          entries,
-        }),
+      const studentsByNis = new Map(classStudents.map((s) => [s.nis, s]));
+      const count = await saveBulkAttendance({
+        date: bulkAttDate,
+        studentsByNis,
+        entries,
       });
-      const result = await res.json();
-      if (!res.ok) {
-        setErrorBanner(result.error || 'Gagal menyimpan absensi massal.');
-        return;
-      }
 
-      const savedList = (result.records ?? []) as AttendanceRecord[];
+      const refreshed = await fetchClassAttendanceForDate(classStudents, bulkAttDate);
       setData((prev) => {
-        if (!prev) return prev;
-        const mapById = new Map(prev.attendance.map((a) => [a.id, a]));
-        for (const rec of savedList) {
-          mapById.set(rec.id, rec);
-        }
-        return {
-          ...prev,
-          attendance: Array.from(mapById.values()).sort((a, b) =>
-            b.date.localeCompare(a.date),
-          ),
-        };
+        const otherDates = prev.attendance.filter((a) => a.date !== bulkAttDate);
+        return { ...prev, attendance: [...otherDates, ...Object.values(refreshed)] };
       });
 
       flashSuccess(
-        `Absensi harian massal tanggal ${bulkAttDate} (${savedList.length} siswa) tersimpan & otomatis terintegrasi ke akun orang tua.`,
+        `Absensi harian massal tanggal ${bulkAttDate} (${count} siswa) tersimpan & otomatis terintegrasi ke akun orang tua.`,
       );
-    } catch {
-      setErrorBanner('Terjadi kesalahan jaringan saat menyimpan absensi massal.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menyimpan absensi massal.');
     } finally {
       setSavingBulkAtt(false);
     }
@@ -955,161 +939,92 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
 
   async function handleSaveNote(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedNis) return;
-    const res = await fetch(`/api/teacher/students/${selectedNis}/note`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ homeroomNote: noteDraft }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal memperbarui catatan wali kelas.');
-      return;
+    if (!currentStudent) return;
+    try {
+      await saveHomeroomNote(currentStudent, noteDraft);
+      flashSuccess('Catatan wali kelas disimpan & diberitahukan ke orang tua.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal memperbarui catatan wali kelas.',
+      );
     }
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            students: prev.students.map((s) =>
-              s.nis === selectedNis ? { ...s, homeroomNote: noteDraft.trim() } : s,
-            ),
-          }
-        : prev,
-    );
-    flashSuccess('Catatan wali kelas disimpan & diberitahukan ke orang tua.');
   }
 
   async function handleAddSchedule(e: React.FormEvent) {
     e.preventDefault();
-    if (!currentStudent) return;
-    const res = await fetch('/api/teacher/schedule', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
+    if (!currentStudent || !schedForm.subject.trim()) return;
+    try {
+      await addScheduleSlot({
         className: currentStudent.className,
         ...schedForm,
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal menambah jadwal.');
-      return;
+      });
+      setSchedForm((prev) => ({ ...prev, subject: '' }));
+      flashSuccess('Jadwal pelajaran baru berhasil ditambahkan.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menambah jadwal.');
     }
-    setData((prev) =>
-      prev ? { ...prev, schedule: [...prev.schedule, result as ScheduleItem] } : prev,
-    );
-    setSchedForm((prev) => ({ ...prev, subject: '' }));
-    flashSuccess('Jadwal pelajaran baru berhasil ditambahkan.');
   }
 
   async function handleDeleteSchedule(id: string) {
-    const res = await fetch(`/api/teacher/schedule/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      setData((prev) =>
-        prev ? { ...prev, schedule: prev.schedule.filter((s) => s.id !== id) } : prev,
-      );
+    try {
+      await deleteScheduleSlot(id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menghapus jadwal.');
     }
   }
 
   async function handleSendReply(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedNis || !replyContent.trim()) return;
-    const res = await fetch('/api/teacher/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        nis: selectedNis,
+    if (!currentStudent || !replyContent.trim()) return;
+    try {
+      await sendTeacherReply({
+        student: currentStudent,
+        senderUid: user.uid,
         category: replyCategory,
         content: replyContent.trim(),
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal mengirim balasan.');
-      return;
+      });
+      setReplyContent('');
+      flashSuccess('Balasan terkirim secara real-time ke orang tua.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal mengirim balasan.');
     }
-    const created = result.message as ParentTeacherMessage;
-    setData((prev) => {
-      if (!prev) return prev;
-      if (prev.messages.some((m) => m.id === created.id)) return prev;
-      return { ...prev, messages: [...prev.messages, created] };
-    });
-    setReplyContent('');
-    flashSuccess('Balasan terkirim secara real-time ke orang tua.');
   }
 
   async function handleCreateStudent(e: React.FormEvent) {
     e.preventDefault();
     setErrorBanner(null);
-    const res = await fetch('/api/teacher/students', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(newStudent),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal menambah siswa.');
-      return;
+    try {
+      const created = await createStudentRecord({
+        ...newStudent,
+        schoolSettings: data.schoolSettings,
+        existingStudents: data.students,
+      });
+      setSelectedNis(created.nis);
+      setShowAddStudent(false);
+      setNewStudent({
+        nis: '',
+        name: '',
+        birthDate: '',
+        className: '6',
+        parentName: '',
+      });
+      flashSuccess(`Siswa ${created.name} (NIS ${created.nis}) berhasil didaftarkan.`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menambah siswa.');
     }
-    const created = result as StudentRecord;
-    setData((prev) =>
-      prev ? { ...prev, students: [...prev.students, created] } : prev,
-    );
-    setSelectedNis(created.nis);
-    setShowAddStudent(false);
-    setNewStudent({
-      nis: '',
-      name: '',
-      birthDate: '',
-      className: '6',
-      parentName: '',
-    });
-    flashSuccess(`Siswa ${created.name} (NIS ${created.nis}) berhasil didaftarkan.`);
   }
 
   async function handleDeleteStudent(nisToDelete: string) {
+    const target = data.students.find((s) => s.nis === nisToDelete);
+    if (!target) return;
     setErrorBanner(null);
-    const res = await fetch(`/api/teacher/students/${nisToDelete}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal menghapus data siswa.');
-      return;
+    try {
+      await deleteStudentRecord(target);
+      setConfirmDeleteNis(null);
+      flashSuccess('Data siswa dihapus dari daftar kelas.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menghapus data siswa.');
     }
-    setConfirmDeleteNis(null);
-    setData((prev) => {
-      if (!prev) return prev;
-      const nextStudents = prev.students.filter((s) => s.nis !== nisToDelete);
-      if (selectedNis === nisToDelete) {
-        setSelectedNis(nextStudents[0]?.nis ?? '');
-      }
-      return {
-        ...prev,
-        students: nextStudents,
-        learningScores: (prev.learningScores ?? []).filter((l) => l.nis !== nisToDelete),
-        grades: prev.grades.filter((g) => g.nis !== nisToDelete),
-        attendance: prev.attendance.filter((a) => a.nis !== nisToDelete),
-        messages: prev.messages.filter((m) => m.nis !== nisToDelete),
-      };
-    });
-    flashSuccess('Data siswa dihapus dari daftar kelas.');
   }
 
   async function handleImageUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -1136,25 +1051,33 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
         reader.readAsDataURL(file);
       });
 
+      const idToken = await user.getIdToken();
       const res = await fetch('/api/teacher/school-image', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ dataUrl }),
       });
       const result = await res.json();
-      if (!res.ok) {
+      if (!res.ok || typeof result.heroImageUrl !== 'string') {
         setErrorBanner(result.error || 'Gagal mengunggah gambar.');
         return;
       }
-      setData((prev) =>
-        prev ? { ...prev, schoolSettings: result as SchoolSettings } : prev,
+
+      await updateSchoolSettings(
+        {
+          ...data.schoolSettings,
+          heroImageUrl: result.heroImageUrl,
+        },
+        data.students,
       );
       flashSuccess('Gambar halaman utama berhasil diperbarui.');
-    } catch {
-      setErrorBanner('Terjadi kesalahan saat mengunggah gambar.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat mengunggah gambar.',
+      );
     } finally {
       setUploadingImage(false);
     }
@@ -1164,63 +1087,42 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
     e.preventDefault();
     if (!schoolNameDraft.trim() || !academicYearDraft.trim()) return;
     setErrorBanner(null);
-    const res = await fetch('/api/teacher/school-settings', {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
+    try {
+      const nextSettings: SchoolSettings = {
+        ...data.schoolSettings,
         schoolName: schoolNameDraft.trim(),
         academicYear: academicYearDraft.trim(),
-      }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal menyimpan pengaturan sekolah.');
-      return;
+      };
+      await updateSchoolSettings(nextSettings, data.students);
+      flashSuccess(
+        `Identitas ${nextSettings.schoolName} (Tahun Pelajaran ${nextSettings.academicYear}) disimpan.`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan pengaturan sekolah.',
+      );
     }
-    const updated = result as SchoolSettings;
-    setData((prev) =>
-      prev
-        ? {
-            ...prev,
-            schoolSettings: updated,
-            students: prev.students.map((s) => ({
-              ...s,
-              schoolName: updated.schoolName,
-              academicYear: updated.academicYear,
-            })),
-          }
-        : prev,
-    );
-    flashSuccess(
-      `Identitas ${updated.schoolName} (Tahun Pelajaran ${updated.academicYear}) disimpan.`,
-    );
   }
 
   async function handleResetHeroImage() {
     setErrorBanner(null);
-    const res = await fetch('/api/teacher/school-settings', {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ resetHeroImage: true }),
-    });
-    const result = await res.json();
-    if (!res.ok) {
-      setErrorBanner(result.error || 'Gagal mengembalikan gambar bawaan.');
-      return;
+    try {
+      await updateSchoolSettings(
+        {
+          ...data.schoolSettings,
+          heroImageUrl: DEFAULT_HERO_IMAGE_URL,
+        },
+        data.students,
+      );
+      flashSuccess('Gambar halaman utama dikembalikan ke gambar bawaan.');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal mengembalikan gambar bawaan.',
+      );
     }
-    setData((prev) =>
-      prev ? { ...prev, schoolSettings: result as SchoolSettings } : prev,
-    );
-    flashSuccess('Gambar halaman utama dikembalikan ke gambar bawaan.');
   }
 
-  if (loading || !data) {
+  if (loading) {
     return (
       <div className="min-h-screen bg-slate-50 p-6 max-w-7xl mx-auto">
         <div className="h-14 bg-white border border-slate-200 rounded-xl animate-pulse" />
@@ -1402,6 +1304,41 @@ export function TeacherPortal({ token, onLogout }: TeacherPortalProps) {
           >
             {errorBanner}
           </div>
+        )}
+
+        {data.students.length === 0 && activeTab !== 'settings' && (
+          <section className="bg-white border border-slate-200 rounded-2xl p-8 text-center max-w-2xl mx-auto space-y-4">
+            <div className="mx-auto w-11 h-11 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center">
+              <Database className="w-5 h-5" />
+            </div>
+            <h2 className="font-display text-lg font-semibold text-slate-900">
+              Database Firestore Kelas 6 Masih Kosong
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed max-w-lg mx-auto">
+              Anda sudah terhubung ke Firebase Firestore. Tambahkan siswa pertama secara manual atau muat data contoh SDN 2 Barukan Kelas 6 (Aisyah, Bima, Nadia) untuk langsung mencoba fitur bersama orang tua.
+            </p>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={seedingSample}
+                onClick={handleSeedSampleData}
+                className="px-4 py-2.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors inline-flex items-center gap-1.5"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  {seedingSample ? 'Memuat Data Contoh...' : 'Muat Data Contoh Kelas 6'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddStudent(true)}
+                className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Tambah Siswa Pertama</span>
+              </button>
+            </div>
+          </section>
         )}
 
         {/* TAB 1: LEARNING SCORES & RAPOR MANAGEMENT */}
