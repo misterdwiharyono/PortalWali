@@ -18,6 +18,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { OperationType, db, handleFirestoreError } from '../firebase';
+import { getDefaultKkmForSubject } from '../constants/asasSubjects';
 import type {
   AppNotification,
   AttendanceRecord,
@@ -29,6 +30,7 @@ import type {
   LearningScoreType,
   MessageCategory,
   ParentTeacherMessage,
+  RunningTextSpeed,
   ScheduleItem,
   SchoolSettings,
   StudentRecord,
@@ -39,7 +41,12 @@ export const TEACHER_ADMIN_EMAIL = 'misterdwiharyono@gmail.com';
 export const DEFAULT_SCHOOL_NAME = 'SDN 2 Barukan';
 export const DEFAULT_ACADEMIC_YEAR = '2026/2027';
 export const DEFAULT_CLASS_NAME = '6';
-export const DEFAULT_HOMEROOM_TEACHER = 'Ibu Ratna Dewi, S.Pd.';
+export const DEFAULT_HOMEROOM_TEACHER = 'Dwi Haryono, S.Pd';
+export const DEFAULT_LATEST_INFO_LABEL = 'INFO PENTING';
+export const DEFAULT_LATEST_INFO =
+  'Hasil ASAS Semester Ganjil Kelas 6 telah dibuka. Orang tua dapat masuk menggunakan NIS dan Kode Unik dari Wali Kelas.';
+export const DEFAULT_LATEST_INFO_SPEED: RunningTextSpeed = 'sedang';
+export const DEFAULT_LATEST_INFO_PAUSE_ON_HOVER = true;
 export const MAX_STUDENTS_PER_CLASS = 35;
 export const MAX_PARENT_LEARNING_SCORES = 10;
 export const DEFAULT_HERO_IMAGE_URL =
@@ -48,7 +55,14 @@ export const DEFAULT_HERO_IMAGE_URL =
 export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   schoolName: DEFAULT_SCHOOL_NAME,
   academicYear: DEFAULT_ACADEMIC_YEAR,
+  homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
   heroImageUrl: DEFAULT_HERO_IMAGE_URL,
+  latestInfo: DEFAULT_LATEST_INFO,
+  latestInfoLabel: DEFAULT_LATEST_INFO_LABEL,
+  latestInfoActive: true,
+  latestInfoSpeed: DEFAULT_LATEST_INFO_SPEED,
+  latestInfoPauseOnHover: DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+  latestInfoUpdatedAt: null,
 };
 
 function toIsoString(val: unknown): string {
@@ -78,10 +92,10 @@ export function computeFinalScore(
   return Math.round(tugas * 0.2 + uh * 0.25 + uts * 0.25 + uas * 0.3);
 }
 
-export function computePredicate(score: number): GradePredicate {
+export function computePredicate(score: number, kkm = 75): GradePredicate {
   if (score >= 90) return 'A';
   if (score >= 80) return 'B';
-  if (score >= 75) return 'C';
+  if (score >= kkm) return 'C';
   return 'D';
 }
 
@@ -102,7 +116,63 @@ export function subjectToDocId(subject: string): string {
   return `g-${slug || 'mapel'}`.slice(0, 120);
 }
 
+export function normalizeAccessCode(code: string): string {
+  return code.trim().toUpperCase();
+}
+
+export function isValidAccessCodeFormat(code: string): boolean {
+  return /^[A-Z0-9_-]{4,32}$/.test(normalizeAccessCode(code));
+}
+
+const ACCESS_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateUniqueAccessCode(usedCodes?: Set<string>): string {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    let suffix = '';
+    const bytes =
+      typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function'
+        ? crypto.getRandomValues(new Uint8Array(6))
+        : null;
+    for (let i = 0; i < 6; i++) {
+      const idx = bytes
+        ? bytes[i] % ACCESS_CODE_ALPHABET.length
+        : Math.floor(Math.random() * ACCESS_CODE_ALPHABET.length);
+      suffix += ACCESS_CODE_ALPHABET[idx];
+    }
+    const candidate = `RK-${suffix}`;
+    if (!usedCodes || !usedCodes.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `RK-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+}
+
 export async function computeStudentClaimKey(
+  nis: string,
+  accessCode: string,
+): Promise<string> {
+  const input = `${nis.trim()}|${normalizeAccessCode(accessCode)}`;
+  const encoded = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computeLegacyDobCodeClaimKey(
+  nis: string,
+  birthDate: string,
+  accessCode: string,
+): Promise<string> {
+  const input = `${nis.trim()}|${birthDate.trim()}|${normalizeAccessCode(accessCode)}`;
+  const encoded = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function computeLegacyStudentClaimKey(
   nis: string,
   birthDate: string,
 ): Promise<string> {
@@ -114,9 +184,28 @@ export async function computeStudentClaimKey(
     .join('');
 }
 
+function isHexClaimKey(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-f0-9]{64}$/.test(val);
+}
+
+const LEGACY_HOMEROOM_TEACHER_PATTERN = /Ibu\s+Ratna\s+Dewi,\s*S\.?Pd\.?/gi;
+
+export function normalizeLegacyTeacherText(
+  text: string,
+  replacement: string = DEFAULT_HOMEROOM_TEACHER,
+): string {
+  if (!text) return text;
+  const cleanReplacement = replacement.trim() || DEFAULT_HOMEROOM_TEACHER;
+  return text.replace(LEGACY_HOMEROOM_TEACHER_PATTERN, cleanReplacement);
+}
+
 // --- Mappers ---
 
 function mapStudentDoc(id: string, data: Record<string, unknown>): StudentRecord {
+  const rawTeacher =
+    typeof data.homeroomTeacher === 'string' && data.homeroomTeacher.trim()
+      ? data.homeroomTeacher
+      : DEFAULT_HOMEROOM_TEACHER;
   return {
     nis: typeof data.nis === 'string' ? data.nis : id,
     name: String(data.name ?? ''),
@@ -125,11 +214,13 @@ function mapStudentDoc(id: string, data: Record<string, unknown>): StudentRecord
     semester: String(data.semester ?? 'Ganjil'),
     academicYear: String(data.academicYear ?? DEFAULT_ACADEMIC_YEAR),
     schoolName: String(data.schoolName ?? DEFAULT_SCHOOL_NAME),
-    homeroomTeacher: String(data.homeroomTeacher ?? DEFAULT_HOMEROOM_TEACHER),
+    homeroomTeacher: normalizeLegacyTeacherText(rawTeacher),
     homeroomNote: String(data.homeroomNote ?? ''),
     parentName: String(data.parentName ?? ''),
     raporPublished: Boolean(data.raporPublished),
     raporPublishedAt: toNullableIsoString(data.raporPublishedAt),
+    accessCode: typeof data.accessCode === 'string' ? data.accessCode : '',
+    activeClaimKey: typeof data.activeClaimKey === 'string' ? data.activeClaimKey : '',
   };
 }
 
@@ -142,7 +233,7 @@ function mapLearningScoreDoc(id: string, data: Record<string, unknown>): Learnin
     title: String(data.title ?? ''),
     score: Number(data.score ?? 0),
     kkm: Number(data.kkm ?? 75),
-    teacherName: String(data.teacherName ?? ''),
+    teacherName: normalizeLegacyTeacherText(String(data.teacherName ?? '')),
     note: String(data.note ?? ''),
     date: String(data.date ?? ''),
     createdAt: toIsoString(data.createdAt),
@@ -154,7 +245,7 @@ function mapGradeDoc(id: string, data: Record<string, unknown>): SubjectGrade {
     id: typeof data.id === 'string' ? data.id : id,
     nis: String(data.nis ?? ''),
     subject: String(data.subject ?? ''),
-    teacherName: String(data.teacherName ?? ''),
+    teacherName: normalizeLegacyTeacherText(String(data.teacherName ?? '')),
     kkm: Number(data.kkm ?? 75),
     tugas: Number(data.tugas ?? 0),
     uh: Number(data.uh ?? 0),
@@ -184,7 +275,9 @@ function mapAttendanceDoc(id: string, data: Record<string, unknown>): Attendance
     date: String(data.date ?? id),
     status: (data.status as AttendanceStatus) ?? 'Hadir',
     note: String(data.note ?? '-'),
-    recordedBy: String(data.recordedBy ?? DEFAULT_HOMEROOM_TEACHER),
+    recordedBy: normalizeLegacyTeacherText(
+      String(data.recordedBy ?? DEFAULT_HOMEROOM_TEACHER),
+    ),
     updatedAt: toIsoString(data.updatedAt),
   };
 }
@@ -197,17 +290,20 @@ function mapScheduleDoc(id: string, data: Record<string, unknown>): ScheduleItem
     startTime: String(data.startTime ?? '07:00'),
     endTime: String(data.endTime ?? '08:00'),
     subject: String(data.subject ?? ''),
-    teacher: String(data.teacher ?? ''),
+    teacher: normalizeLegacyTeacherText(String(data.teacher ?? '')),
     room: String(data.room ?? ''),
   };
 }
 
 function mapMessageDoc(id: string, data: Record<string, unknown>): ParentTeacherMessage {
+  const senderRole = data.senderRole === 'teacher' ? 'teacher' : 'parent';
+  const rawSenderName = String(data.senderName ?? '');
   return {
     id: typeof data.id === 'string' ? data.id : id,
     nis: String(data.nis ?? ''),
-    senderRole: data.senderRole === 'teacher' ? 'teacher' : 'parent',
-    senderName: String(data.senderName ?? ''),
+    senderRole,
+    senderName:
+      senderRole === 'teacher' ? normalizeLegacyTeacherText(rawSenderName) : rawSenderName,
     category: (data.category as MessageCategory) ?? 'Masukan',
     content: String(data.content ?? ''),
     createdAt: toIsoString(data.createdAt),
@@ -220,7 +316,7 @@ function mapNotificationDoc(id: string, data: Record<string, unknown>): AppNotif
     nis: String(data.nis ?? ''),
     type: (data.type as AppNotification['type']) ?? 'grade',
     title: String(data.title ?? ''),
-    message: String(data.message ?? ''),
+    message: normalizeLegacyTeacherText(String(data.message ?? '')),
     createdAt: toIsoString(data.createdAt),
     read: Boolean(data.read),
   };
@@ -253,18 +349,24 @@ export async function getLinkedParentNis(uid: string): Promise<string | null> {
   }
 }
 
-export async function verifyAndLinkChild(
+export async function verifyAndLinkChildWithCode(
   uid: string,
   nis: string,
-  birthDate: string,
+  accessCode: string,
 ): Promise<string> {
   const cleanNis = nis.trim();
-  const cleanDob = birthDate.trim();
-  if (!/^[a-zA-Z0-9_-]{3,32}$/.test(cleanNis) || !/^\d{4}-\d{2}-\d{2}$/.test(cleanDob)) {
-    throw new Error('Masukkan format NIS dan tanggal lahir anak yang valid.');
+  const cleanCode = normalizeAccessCode(accessCode);
+
+  if (!/^[a-zA-Z0-9_-]{3,32}$/.test(cleanNis)) {
+    throw new Error('Masukkan format NIS siswa yang valid.');
+  }
+  if (!/^[A-Z0-9_-]{4,32}$/.test(cleanCode)) {
+    throw new Error(
+      'Kode unik harus terdiri dari 4–32 karakter (huruf kapital, angka, tanda hubung - atau _).',
+    );
   }
 
-  const claimKey = await computeStudentClaimKey(cleanNis, cleanDob);
+  const claimKey = await computeStudentClaimKey(cleanNis, cleanCode);
   const claimPath = `studentClaimIndex/${claimKey}`;
   let claimSnap;
   try {
@@ -275,7 +377,7 @@ export async function verifyAndLinkChild(
 
   if (!claimSnap.exists() || claimSnap.data()?.nis !== cleanNis) {
     throw new Error(
-      'NIS atau tanggal lahir anak tidak sesuai, atau data siswa belum didaftarkan oleh wali kelas.',
+      'Kombinasi NIS atau kode unik tidak cocok. Hubungi wali kelas untuk memastikan kode unik siswa.',
     );
   }
 
@@ -320,8 +422,33 @@ export function subscribeSchoolSettings(
         schoolName: typeof d.schoolName === 'string' ? d.schoolName : DEFAULT_SCHOOL_NAME,
         academicYear:
           typeof d.academicYear === 'string' ? d.academicYear : DEFAULT_ACADEMIC_YEAR,
+        homeroomTeacher:
+          typeof d.homeroomTeacher === 'string' && d.homeroomTeacher.trim()
+            ? d.homeroomTeacher
+            : DEFAULT_HOMEROOM_TEACHER,
         heroImageUrl:
           typeof d.heroImageUrl === 'string' ? d.heroImageUrl : DEFAULT_HERO_IMAGE_URL,
+        latestInfo:
+          'latestInfo' in d && typeof d.latestInfo === 'string'
+            ? d.latestInfo
+            : DEFAULT_LATEST_INFO,
+        latestInfoLabel:
+          typeof d.latestInfoLabel === 'string' && d.latestInfoLabel.trim()
+            ? d.latestInfoLabel
+            : DEFAULT_LATEST_INFO_LABEL,
+        latestInfoActive:
+          typeof d.latestInfoActive === 'boolean' ? d.latestInfoActive : true,
+        latestInfoSpeed:
+          d.latestInfoSpeed === 'lambat' ||
+          d.latestInfoSpeed === 'sedang' ||
+          d.latestInfoSpeed === 'cepat'
+            ? d.latestInfoSpeed
+            : DEFAULT_LATEST_INFO_SPEED,
+        latestInfoPauseOnHover:
+          typeof d.latestInfoPauseOnHover === 'boolean'
+            ? d.latestInfoPauseOnHover
+            : DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+        latestInfoUpdatedAt: toNullableIsoString(d.latestInfoUpdatedAt),
       });
     },
     (error) => {
@@ -335,6 +462,7 @@ export function subscribeSchoolSettings(
 export function subscribeStudentRecord(
   nis: string,
   onData: (student: StudentRecord | null) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}`;
   return onSnapshot(
@@ -347,6 +475,11 @@ export function subscribeStudentRecord(
       onData(mapStudentDoc(snap.id, snap.data()));
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.GET, path);
     },
   );
@@ -356,6 +489,7 @@ export function subscribeLearningScores(
   nis: string,
   maxItems: number,
   onData: (scores: LearningScoreEntry[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/learningScores`;
   const q = query(
@@ -375,6 +509,11 @@ export function subscribeLearningScores(
       onData(items);
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -383,6 +522,7 @@ export function subscribeLearningScores(
 export function subscribeGrades(
   nis: string,
   onData: (grades: SubjectGrade[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/grades`;
   const q = query(collection(db, 'students', nis, 'grades'), limit(40));
@@ -395,6 +535,11 @@ export function subscribeGrades(
       onData(items);
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -403,6 +548,7 @@ export function subscribeGrades(
 export function subscribeProgressHistory(
   nis: string,
   onData: (points: LearningProgressPoint[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/progress`;
   const q = query(
@@ -416,6 +562,11 @@ export function subscribeProgressHistory(
       onData(snap.docs.map((d) => mapProgressDoc(d.id, d.data())));
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -424,6 +575,7 @@ export function subscribeProgressHistory(
 export function subscribeAttendance(
   nis: string,
   onData: (records: AttendanceRecord[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/attendance`;
   const q = query(
@@ -437,6 +589,11 @@ export function subscribeAttendance(
       onData(snap.docs.map((d) => mapAttendanceDoc(d.id, d.data())));
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -445,6 +602,7 @@ export function subscribeAttendance(
 export function subscribeMessages(
   nis: string,
   onData: (messages: ParentTeacherMessage[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/messages`;
   const q = query(
@@ -458,6 +616,11 @@ export function subscribeMessages(
       onData(snap.docs.map((d) => mapMessageDoc(d.id, d.data())));
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -466,6 +629,7 @@ export function subscribeMessages(
 export function subscribeNotifications(
   nis: string,
   onData: (notifications: AppNotification[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = `students/${nis}/notifications`;
   const q = query(
@@ -479,6 +643,11 @@ export function subscribeNotifications(
       onData(snap.docs.map((d) => mapNotificationDoc(d.id, d.data())));
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -487,6 +656,7 @@ export function subscribeNotifications(
 export function subscribeClassSchedule(
   className: string,
   onData: (items: ScheduleItem[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const path = 'schedules';
   const q = query(
@@ -503,6 +673,11 @@ export function subscribeClassSchedule(
       onData(items);
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     },
   );
@@ -556,6 +731,7 @@ export async function markNotificationsRead(
 
 export function subscribeAllStudents(
   onData: (students: StudentRecord[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const q = query(collection(db, 'students'), limit(100));
   return onSnapshot(
@@ -567,6 +743,11 @@ export function subscribeAllStudents(
       onData(items);
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, 'students');
     },
   );
@@ -574,6 +755,7 @@ export function subscribeAllStudents(
 
 export function subscribeAllSchedules(
   onData: (items: ScheduleItem[]) => void,
+  onPermissionDenied?: () => void,
 ): Unsubscribe {
   const q = query(collection(db, 'schedules'), limit(100));
   return onSnapshot(
@@ -585,6 +767,11 @@ export function subscribeAllSchedules(
       onData(items);
     },
     (error) => {
+      const code = (error as { code?: string })?.code ?? '';
+      if (code === 'permission-denied' && onPermissionDenied) {
+        onPermissionDenied();
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, 'schedules');
     },
   );
@@ -636,28 +823,141 @@ export async function fetchClassGradesForSubject(
   return map;
 }
 
+export async function fetchAllClassGrades(
+  students: StudentRecord[],
+): Promise<SubjectGrade[]> {
+  if (students.length === 0) return [];
+  const all: SubjectGrade[] = [];
+  await Promise.all(
+    students.map(async (s) => {
+      const path = `students/${s.nis}/grades`;
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'students', s.nis, 'grades'), limit(25)),
+        );
+        for (const d of snap.docs) {
+          all.push(mapGradeDoc(d.id, d.data()));
+        }
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    }),
+  );
+  return all;
+}
+
 // --- Teacher Write Actions ---
 
 export async function updateSchoolSettings(
   next: SchoolSettings,
   students: StudentRecord[],
 ): Promise<void> {
+  const cleanSchoolName = next.schoolName.trim().slice(0, 120) || DEFAULT_SCHOOL_NAME;
+  const cleanAcademicYear = next.academicYear.trim().slice(0, 32) || DEFAULT_ACADEMIC_YEAR;
+  const cleanHomeroomTeacher =
+    next.homeroomTeacher.trim().slice(0, 120) || DEFAULT_HOMEROOM_TEACHER;
+  const cleanHeroImageUrl = next.heroImageUrl.trim().slice(0, 500) || DEFAULT_HERO_IMAGE_URL;
+
+  const schoolRef = doc(db, 'settings', 'school');
+  const existingSnap = await getDoc(schoolRef);
+
   const batch = writeBatch(db);
-  batch.set(doc(db, 'settings', 'school'), {
-    schoolName: next.schoolName.trim().slice(0, 120),
-    academicYear: next.academicYear.trim().slice(0, 32),
-    heroImageUrl: next.heroImageUrl.trim().slice(0, 500),
-    updatedAt: serverTimestamp(),
-  });
+  if (existingSnap.exists()) {
+    batch.update(schoolRef, {
+      schoolName: cleanSchoolName,
+      academicYear: cleanAcademicYear,
+      homeroomTeacher: cleanHomeroomTeacher,
+      heroImageUrl: cleanHeroImageUrl,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(schoolRef, {
+      schoolName: cleanSchoolName,
+      academicYear: cleanAcademicYear,
+      homeroomTeacher: cleanHomeroomTeacher,
+      heroImageUrl: cleanHeroImageUrl,
+      latestInfo: next.latestInfo.trim().slice(0, 600),
+      latestInfoLabel: next.latestInfoLabel.trim().slice(0, 40) || DEFAULT_LATEST_INFO_LABEL,
+      latestInfoActive: Boolean(next.latestInfoActive),
+      latestInfoSpeed: next.latestInfoSpeed ?? DEFAULT_LATEST_INFO_SPEED,
+      latestInfoPauseOnHover:
+        typeof next.latestInfoPauseOnHover === 'boolean'
+          ? next.latestInfoPauseOnHover
+          : DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+      latestInfoUpdatedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
   for (const s of students) {
     batch.update(doc(db, 'students', s.nis), {
-      schoolName: next.schoolName.trim().slice(0, 120),
-      academicYear: next.academicYear.trim().slice(0, 32),
+      schoolName: cleanSchoolName,
+      academicYear: cleanAcademicYear,
+      homeroomTeacher: cleanHomeroomTeacher,
       updatedAt: serverTimestamp(),
     });
   }
   try {
     await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'settings/school');
+  }
+}
+
+export async function updateLatestSchoolInfo(params: {
+  latestInfo: string;
+  latestInfoLabel: string;
+  latestInfoActive: boolean;
+  latestInfoSpeed?: RunningTextSpeed;
+  latestInfoPauseOnHover?: boolean;
+  currentSettings: SchoolSettings;
+}): Promise<void> {
+  const cleanInfo = params.latestInfo.trim().slice(0, 600);
+  const cleanLabel =
+    params.latestInfoLabel.trim().slice(0, 40) || DEFAULT_LATEST_INFO_LABEL;
+  const isActive = Boolean(params.latestInfoActive) && cleanInfo.length > 0;
+  const cleanSpeed: RunningTextSpeed =
+    params.latestInfoSpeed ??
+    params.currentSettings.latestInfoSpeed ??
+    DEFAULT_LATEST_INFO_SPEED;
+  const cleanPauseOnHover =
+    typeof params.latestInfoPauseOnHover === 'boolean'
+      ? params.latestInfoPauseOnHover
+      : params.currentSettings.latestInfoPauseOnHover ?? DEFAULT_LATEST_INFO_PAUSE_ON_HOVER;
+
+  const schoolRef = doc(db, 'settings', 'school');
+  try {
+    const existingSnap = await getDoc(schoolRef);
+    if (existingSnap.exists()) {
+      await updateDoc(schoolRef, {
+        latestInfo: cleanInfo,
+        latestInfoLabel: cleanLabel,
+        latestInfoActive: isActive,
+        latestInfoSpeed: cleanSpeed,
+        latestInfoPauseOnHover: cleanPauseOnHover,
+        latestInfoUpdatedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(schoolRef, {
+        schoolName:
+          params.currentSettings.schoolName.trim().slice(0, 120) || DEFAULT_SCHOOL_NAME,
+        academicYear:
+          params.currentSettings.academicYear.trim().slice(0, 32) || DEFAULT_ACADEMIC_YEAR,
+        homeroomTeacher:
+          params.currentSettings.homeroomTeacher.trim().slice(0, 120) ||
+          DEFAULT_HOMEROOM_TEACHER,
+        heroImageUrl:
+          params.currentSettings.heroImageUrl.trim().slice(0, 500) ||
+          DEFAULT_HERO_IMAGE_URL,
+        latestInfo: cleanInfo,
+        latestInfoLabel: cleanLabel,
+        latestInfoActive: isActive,
+        latestInfoSpeed: cleanSpeed,
+        latestInfoPauseOnHover: cleanPauseOnHover,
+        latestInfoUpdatedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'settings/school');
   }
@@ -669,6 +969,8 @@ export async function createStudentRecord(params: {
   birthDate: string;
   className: string;
   parentName: string;
+  homeroomTeacher?: string;
+  accessCode?: string;
   schoolSettings: SchoolSettings;
   existingStudents: StudentRecord[];
 }): Promise<StudentRecord> {
@@ -677,6 +979,11 @@ export async function createStudentRecord(params: {
   const cleanDob = params.birthDate.trim();
   const cleanClass = params.className.trim() || DEFAULT_CLASS_NAME;
   const cleanParent = params.parentName.trim();
+  const cleanHomeroomTeacher = (
+    params.homeroomTeacher?.trim() ||
+    params.schoolSettings.homeroomTeacher.trim() ||
+    DEFAULT_HOMEROOM_TEACHER
+  ).slice(0, 120);
 
   if (
     !/^[a-zA-Z0-9_-]{3,32}$/.test(cleanNis) ||
@@ -698,7 +1005,22 @@ export async function createStudentRecord(params: {
     );
   }
 
-  const claimKey = await computeStudentClaimKey(cleanNis, cleanDob);
+  const usedCodes = new Set(
+    params.existingStudents.map((s) => normalizeAccessCode(s.accessCode)).filter(Boolean),
+  );
+  const rawCode = params.accessCode ? normalizeAccessCode(params.accessCode) : '';
+  const finalAccessCode = rawCode || generateUniqueAccessCode(usedCodes);
+
+  if (!/^[A-Z0-9_-]{4,32}$/.test(finalAccessCode)) {
+    throw new Error(
+      'Kode unik harus 4–32 karakter (hanya huruf kapital, angka, tanda hubung - atau _).',
+    );
+  }
+  if (usedCodes.has(finalAccessCode)) {
+    throw new Error('Kode unik tersebut sudah dipakai oleh siswa lain. Gunakan kode lain.');
+  }
+
+  const claimKey = await computeStudentClaimKey(cleanNis, finalAccessCode);
   const newStudent: StudentRecord = {
     nis: cleanNis,
     name: cleanName.slice(0, 120),
@@ -707,23 +1029,28 @@ export async function createStudentRecord(params: {
     semester: 'Ganjil',
     academicYear: params.schoolSettings.academicYear,
     schoolName: params.schoolSettings.schoolName,
-    homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
+    homeroomTeacher: cleanHomeroomTeacher,
     homeroomNote: 'Siswa Kelas 6 terdaftar pada semester berjalan.',
     parentName: cleanParent.slice(0, 120),
     raporPublished: false,
     raporPublishedAt: null,
+    accessCode: finalAccessCode,
+    activeClaimKey: claimKey,
   };
 
+  const existingClaimSnap = await getDoc(doc(db, 'studentClaimIndex', claimKey));
   const batch = writeBatch(db);
   batch.set(doc(db, 'students', cleanNis), {
     ...newStudent,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
-  batch.set(doc(db, 'studentClaimIndex', claimKey), {
-    nis: cleanNis,
-    createdAt: serverTimestamp(),
-  });
+  if (!existingClaimSnap.exists()) {
+    batch.set(doc(db, 'studentClaimIndex', claimKey), {
+      nis: cleanNis,
+      createdAt: serverTimestamp(),
+    });
+  }
 
   try {
     await batch.commit();
@@ -733,8 +1060,301 @@ export async function createStudentRecord(params: {
   }
 }
 
+export interface BulkStudentInput {
+  nis: string;
+  name: string;
+  birthDate: string;
+  className: string;
+  parentName: string;
+  accessCode?: string;
+}
+
+export async function createStudentsBulk(params: {
+  rows: BulkStudentInput[];
+  schoolSettings: SchoolSettings;
+  existingStudents: StudentRecord[];
+  homeroomTeacher?: string;
+}): Promise<{ created: StudentRecord[]; skippedNis: string[] }> {
+  if (params.rows.length === 0) {
+    throw new Error('Tidak ada data siswa yang dipilih untuk disimpan.');
+  }
+
+  const existingNisSet = new Set(
+    params.existingStudents.map((s) => s.nis.trim().toLowerCase()),
+  );
+  const usedCodes = new Set(
+    params.existingStudents.map((s) => normalizeAccessCode(s.accessCode)).filter(Boolean),
+  );
+  const classCounts = new Map<string, number>();
+  for (const s of params.existingStudents) {
+    const key = s.className.trim().toLowerCase();
+    classCounts.set(key, (classCounts.get(key) ?? 0) + 1);
+  }
+
+  const cleanHomeroomTeacher = (
+    params.homeroomTeacher?.trim() ||
+    params.schoolSettings.homeroomTeacher.trim() ||
+    DEFAULT_HOMEROOM_TEACHER
+  ).slice(0, 120);
+  const cleanAcademicYear =
+    params.schoolSettings.academicYear.trim().slice(0, 32) || DEFAULT_ACADEMIC_YEAR;
+  const cleanSchoolName =
+    params.schoolSettings.schoolName.trim().slice(0, 120) || DEFAULT_SCHOOL_NAME;
+
+  const created: StudentRecord[] = [];
+  const skippedNis: string[] = [];
+  const seenInBatch = new Set<string>();
+  const batch = writeBatch(db);
+
+  for (const row of params.rows) {
+    const cleanNis = row.nis.trim();
+    const nisKey = cleanNis.toLowerCase();
+    const cleanName = row.name.trim().slice(0, 120);
+    const cleanDob = row.birthDate.trim();
+    const cleanClass = (row.className.trim() || DEFAULT_CLASS_NAME).slice(0, 32);
+    const cleanParent = (row.parentName.trim() || 'Orang Tua / Wali').slice(0, 120);
+
+    if (
+      !/^[a-zA-Z0-9_-]{3,32}$/.test(cleanNis) ||
+      !cleanName ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(cleanDob)
+    ) {
+      throw new Error(
+        `Data siswa NIS "${cleanNis || '-'}" (${cleanName || 'Tanpa Nama'}) tidak valid. Periksa format NIS, nama, dan tanggal lahir (YYYY-MM-DD).`,
+      );
+    }
+
+    if (existingNisSet.has(nisKey) || seenInBatch.has(nisKey)) {
+      skippedNis.push(cleanNis);
+      continue;
+    }
+    seenInBatch.add(nisKey);
+
+    const classKey = cleanClass.toLowerCase();
+    const nextClassCount = (classCounts.get(classKey) ?? 0) + 1;
+    if (nextClassCount > MAX_STUDENTS_PER_CLASS) {
+      throw new Error(
+        `Kapasitas Kelas ${cleanClass} melebihi batas maksimal ${MAX_STUDENTS_PER_CLASS} siswa.`,
+      );
+    }
+    classCounts.set(classKey, nextClassCount);
+
+    const requestedCode = row.accessCode ? normalizeAccessCode(row.accessCode) : '';
+    let finalAccessCode = '';
+    if (requestedCode) {
+      if (!/^[A-Z0-9_-]{4,32}$/.test(requestedCode)) {
+        throw new Error(
+          `Kode unik untuk NIS ${cleanNis} harus 4–32 karakter (huruf kapital, angka, - atau _).`,
+        );
+      }
+      if (usedCodes.has(requestedCode)) {
+        throw new Error(
+          `Kode unik "${requestedCode}" pada NIS ${cleanNis} duplikat dengan siswa lain.`,
+        );
+      }
+      finalAccessCode = requestedCode;
+    } else {
+      finalAccessCode = generateUniqueAccessCode(usedCodes);
+    }
+    usedCodes.add(finalAccessCode);
+
+    const claimKey = await computeStudentClaimKey(cleanNis, finalAccessCode);
+    const newStudent: StudentRecord = {
+      nis: cleanNis,
+      name: cleanName,
+      birthDate: cleanDob,
+      className: cleanClass,
+      semester: 'Ganjil',
+      academicYear: cleanAcademicYear,
+      schoolName: cleanSchoolName,
+      homeroomTeacher: cleanHomeroomTeacher,
+      homeroomNote: `Siswa Kelas ${cleanClass} terdaftar pada semester berjalan.`,
+      parentName: cleanParent,
+      raporPublished: false,
+      raporPublishedAt: null,
+      accessCode: finalAccessCode,
+      activeClaimKey: claimKey,
+    };
+
+    const existingClaimSnap = await getDoc(doc(db, 'studentClaimIndex', claimKey));
+    batch.set(doc(db, 'students', cleanNis), {
+      ...newStudent,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    if (!existingClaimSnap.exists()) {
+      batch.set(doc(db, 'studentClaimIndex', claimKey), {
+        nis: cleanNis,
+        createdAt: serverTimestamp(),
+      });
+    }
+    created.push(newStudent);
+  }
+
+  if (created.length === 0) {
+    return { created: [], skippedNis };
+  }
+
+  try {
+    await batch.commit();
+    return { created, skippedNis };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, 'students/*');
+  }
+}
+
+export async function updateStudentAccessCode(params: {
+  student: StudentRecord;
+  nextAccessCode?: string;
+  existingStudents?: StudentRecord[];
+}): Promise<string> {
+  const usedCodes = new Set(
+    (params.existingStudents ?? [])
+      .filter((s) => s.nis !== params.student.nis)
+      .map((s) => normalizeAccessCode(s.accessCode))
+      .filter(Boolean),
+  );
+
+  const requested = params.nextAccessCode ? normalizeAccessCode(params.nextAccessCode) : '';
+  const finalCode = requested || generateUniqueAccessCode(usedCodes);
+
+  if (!/^[A-Z0-9_-]{4,32}$/.test(finalCode)) {
+    throw new Error(
+      'Kode unik harus 4–32 karakter (hanya huruf kapital, angka, tanda hubung - atau _).',
+    );
+  }
+  if (usedCodes.has(finalCode)) {
+    throw new Error('Kode unik tersebut sudah dipakai oleh siswa lain.');
+  }
+
+  const newClaimKey = await computeStudentClaimKey(params.student.nis, finalCode);
+  const legacyDobCodeKey = await computeLegacyDobCodeClaimKey(
+    params.student.nis,
+    params.student.birthDate,
+    finalCode,
+  );
+  const legacyClaimKey = await computeLegacyStudentClaimKey(
+    params.student.nis,
+    params.student.birthDate,
+  );
+
+  const existingNewClaim = await getDoc(doc(db, 'studentClaimIndex', newClaimKey));
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'students', params.student.nis), {
+    accessCode: finalCode,
+    activeClaimKey: newClaimKey,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (!existingNewClaim.exists()) {
+    batch.set(doc(db, 'studentClaimIndex', newClaimKey), {
+      nis: params.student.nis,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  if (isHexClaimKey(params.student.activeClaimKey) && params.student.activeClaimKey !== newClaimKey) {
+    batch.delete(doc(db, 'studentClaimIndex', params.student.activeClaimKey));
+  }
+  if (legacyDobCodeKey !== newClaimKey && legacyDobCodeKey !== params.student.activeClaimKey) {
+    batch.delete(doc(db, 'studentClaimIndex', legacyDobCodeKey));
+  }
+  if (legacyClaimKey !== newClaimKey) {
+    batch.delete(doc(db, 'studentClaimIndex', legacyClaimKey));
+  }
+
+  try {
+    await batch.commit();
+    return finalCode;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `students/${params.student.nis}`);
+  }
+}
+
+export async function ensureStudentsHaveAccessCodes(
+  students: StudentRecord[],
+): Promise<number> {
+  if (students.length === 0) return 0;
+
+  const defaultSampleCodes: Record<string, string> = {
+    '2024001': 'AISYAH01',
+    '2024002': 'BIMA02',
+    '2024003': 'NADIA03',
+  };
+
+  const usedCodes = new Set(
+    students.map((s) => normalizeAccessCode(s.accessCode)).filter(Boolean),
+  );
+
+  const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+  for (const s of students) {
+    const existingCode = normalizeAccessCode(s.accessCode);
+    let nextCode = isValidAccessCodeFormat(existingCode) ? existingCode : '';
+    if (!nextCode) {
+      const sampleCandidate = defaultSampleCodes[s.nis];
+      if (sampleCandidate && !usedCodes.has(sampleCandidate)) {
+        nextCode = sampleCandidate;
+      } else {
+        nextCode = generateUniqueAccessCode(usedCodes);
+      }
+    }
+    usedCodes.add(nextCode);
+
+    const nextClaimKey = await computeStudentClaimKey(s.nis, nextCode);
+    const needsUpdate =
+      !isValidAccessCodeFormat(s.accessCode) ||
+      !isHexClaimKey(s.activeClaimKey) ||
+      s.activeClaimKey !== nextClaimKey;
+    if (!needsUpdate) {
+      continue;
+    }
+
+    const legacyDobCodeKey = await computeLegacyDobCodeClaimKey(s.nis, s.birthDate, nextCode);
+    const legacyKey = await computeLegacyStudentClaimKey(s.nis, s.birthDate);
+    const existingClaimSnap = await getDoc(doc(db, 'studentClaimIndex', nextClaimKey));
+
+    ops.push((batch) => {
+      batch.update(doc(db, 'students', s.nis), {
+        accessCode: nextCode,
+        activeClaimKey: nextClaimKey,
+        updatedAt: serverTimestamp(),
+      });
+      if (!existingClaimSnap.exists()) {
+        batch.set(doc(db, 'studentClaimIndex', nextClaimKey), {
+          nis: s.nis,
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (isHexClaimKey(s.activeClaimKey) && s.activeClaimKey !== nextClaimKey) {
+        batch.delete(doc(db, 'studentClaimIndex', s.activeClaimKey));
+      }
+      if (legacyDobCodeKey !== nextClaimKey && legacyDobCodeKey !== s.activeClaimKey) {
+        batch.delete(doc(db, 'studentClaimIndex', legacyDobCodeKey));
+      }
+      if (legacyKey !== nextClaimKey) {
+        batch.delete(doc(db, 'studentClaimIndex', legacyKey));
+      }
+    });
+  }
+
+  if (ops.length === 0) return 0;
+
+  try {
+    for (let i = 0; i < ops.length; i += 100) {
+      const batch = writeBatch(db);
+      for (const apply of ops.slice(i, i + 100)) {
+        apply(batch);
+      }
+      await batch.commit();
+    }
+    return ops.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'students/*');
+  }
+}
+
 export async function deleteStudentRecord(student: StudentRecord): Promise<void> {
-  const claimKey = await computeStudentClaimKey(student.nis, student.birthDate);
+  const legacyClaimKey = await computeLegacyStudentClaimKey(student.nis, student.birthDate);
   const subcollections = [
     'learningScores',
     'grades',
@@ -751,7 +1371,24 @@ export async function deleteStudentRecord(student: StudentRecord): Promise<void>
       docRefs.push(d.ref);
     }
   }
-  docRefs.push(doc(db, 'studentClaimIndex', claimKey));
+  if (isHexClaimKey(student.activeClaimKey)) {
+    docRefs.push(doc(db, 'studentClaimIndex', student.activeClaimKey));
+  }
+  if (student.accessCode) {
+    const computedKey = await computeStudentClaimKey(student.nis, student.accessCode);
+    if (computedKey !== student.activeClaimKey) {
+      docRefs.push(doc(db, 'studentClaimIndex', computedKey));
+    }
+    const legacyDobCodeKey = await computeLegacyDobCodeClaimKey(
+      student.nis,
+      student.birthDate,
+      student.accessCode,
+    );
+    if (legacyDobCodeKey !== student.activeClaimKey && legacyDobCodeKey !== computedKey) {
+      docRefs.push(doc(db, 'studentClaimIndex', legacyDobCodeKey));
+    }
+  }
+  docRefs.push(doc(db, 'studentClaimIndex', legacyClaimKey));
   docRefs.push(doc(db, 'students', student.nis));
 
   try {
@@ -1117,6 +1754,301 @@ export async function deleteSubjectGrade(nis: string, gradeId: string): Promise<
   }
 }
 
+export async function saveBulkAsasSubjectScores(params: {
+  subject: string;
+  teacherName: string;
+  kkm: number;
+  defaultDescription: string;
+  publishToParents: boolean;
+  studentsByNis: Map<string, StudentRecord>;
+  entries: Array<{
+    nis: string;
+    score: number;
+    description?: string;
+  }>;
+}): Promise<number> {
+  const cleanSubject = params.subject.trim().slice(0, 100);
+  const gradeId = subjectToDocId(cleanSubject);
+  const cleanTeacher = params.teacherName.trim().slice(0, 120) || DEFAULT_HOMEROOM_TEACHER;
+  const fallbackDesc =
+    params.defaultDescription.trim() ||
+    `Capaian ASAS Semester Ganjil pada mata pelajaran ${cleanSubject}.`;
+
+  const batch = writeBatch(db);
+  for (const row of params.entries) {
+    const student = params.studentsByNis.get(row.nis);
+    if (!student) continue;
+    const score = Math.max(0, Math.min(100, Math.round(row.score)));
+    const predicate = computePredicate(score, params.kkm);
+    const desc = (row.description?.trim() || fallbackDesc).slice(0, 600);
+
+    batch.set(doc(db, 'students', student.nis, 'grades', gradeId), {
+      id: gradeId,
+      nis: student.nis,
+      subject: cleanSubject,
+      teacherName: cleanTeacher,
+      kkm: params.kkm,
+      tugas: score,
+      uh: score,
+      uts: score,
+      uas: score,
+      finalScore: score,
+      predicate,
+      description: desc,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (params.publishToParents && !student.raporPublished) {
+      batch.update(doc(db, 'students', student.nis), {
+        raporPublished: true,
+        raporPublishedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (params.publishToParents || student.raporPublished) {
+      const notifId = makeSafeId('n');
+      batch.set(doc(db, 'students', student.nis, 'notifications', notifId), {
+        id: notifId,
+        nis: student.nis,
+        type: 'rapor',
+        title: `Nilai ASAS Ganjil: ${cleanSubject}`.slice(0, 160),
+        message: `${student.homeroomTeacher} menginput hasil ASAS Semester Ganjil ${cleanSubject} — Nilai ${score} (Predikat ${predicate}).`.slice(
+          0,
+          500,
+        ),
+        createdAt: serverTimestamp(),
+        read: false,
+      });
+    }
+  }
+
+  try {
+    await batch.commit();
+    return params.entries.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'students/*/grades');
+  }
+}
+
+export async function saveStudentAllAsasScores(params: {
+  student: StudentRecord;
+  teacherName: string;
+  kkm?: number;
+  publishToParents: boolean;
+  entries: Array<{
+    subject: string;
+    score: number;
+    kkm?: number;
+    description?: string;
+  }>;
+}): Promise<number> {
+  if (params.entries.length === 0) return 0;
+  const cleanTeacher =
+    params.teacherName.trim().slice(0, 120) || params.student.homeroomTeacher;
+  const batch = writeBatch(db);
+  let totalScore = 0;
+
+  for (const entry of params.entries) {
+    const cleanSubject = entry.subject.trim().slice(0, 100);
+    const gradeId = subjectToDocId(cleanSubject);
+    const score = Math.max(0, Math.min(100, Math.round(entry.score)));
+    const subjectKkm = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(entry.kkm ?? params.kkm ?? getDefaultKkmForSubject(cleanSubject)),
+      ),
+    );
+    const predicate = computePredicate(score, subjectKkm);
+    const desc = (
+      entry.description?.trim() ||
+      `Capaian ASAS Semester Ganjil pada mata pelajaran ${cleanSubject}.`
+    ).slice(0, 600);
+    totalScore += score;
+
+    batch.set(doc(db, 'students', params.student.nis, 'grades', gradeId), {
+      id: gradeId,
+      nis: params.student.nis,
+      subject: cleanSubject,
+      teacherName: cleanTeacher,
+      kkm: subjectKkm,
+      tugas: score,
+      uh: score,
+      uts: score,
+      uas: score,
+      finalScore: score,
+      predicate,
+      description: desc,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const avg = Number((totalScore / params.entries.length).toFixed(1));
+  batch.set(doc(db, 'students', params.student.nis, 'progress', 'p-current'), {
+    id: 'p-current',
+    nis: params.student.nis,
+    label: 'ASAS Ganjil',
+    averageScore: avg,
+    recordedAt: serverTimestamp(),
+  });
+
+  if (params.publishToParents && !params.student.raporPublished) {
+    batch.update(doc(db, 'students', params.student.nis), {
+      raporPublished: true,
+      raporPublishedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (params.publishToParents || params.student.raporPublished) {
+    const notifId = makeSafeId('n');
+    batch.set(doc(db, 'students', params.student.nis, 'notifications', notifId), {
+      id: notifId,
+      nis: params.student.nis,
+      type: 'rapor',
+      title: 'Hasil ASAS Semester Ganjil Diperbarui',
+      message: `${params.student.homeroomTeacher} memperbarui ${params.entries.length} nilai ASAS Semester Ganjil untuk ${params.student.name} (Rata-rata ${avg}).`.slice(
+        0,
+        500,
+      ),
+      createdAt: serverTimestamp(),
+      read: false,
+    });
+  }
+
+  try {
+    await batch.commit();
+    return params.entries.length;
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      OperationType.WRITE,
+      `students/${params.student.nis}/grades`,
+    );
+  }
+}
+
+export async function saveBulkAsasMatrixScores(params: {
+  teacherName: string;
+  kkm?: number;
+  kkmBySubject?: Partial<Record<string, number>>;
+  publishToParents: boolean;
+  studentsByNis: Map<string, StudentRecord>;
+  entries: Array<{
+    nis: string;
+    scores: Array<{ subject: string; score: number; kkm?: number }>;
+  }>;
+}): Promise<{ studentCount: number; gradeCount: number }> {
+  const cleanTeacher = params.teacherName.trim().slice(0, 120) || DEFAULT_HOMEROOM_TEACHER;
+  const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+  let gradeCount = 0;
+  let studentCount = 0;
+
+  for (const row of params.entries) {
+    const student = params.studentsByNis.get(row.nis);
+    if (!student || row.scores.length === 0) continue;
+    studentCount++;
+
+    let totalScore = 0;
+    for (const item of row.scores) {
+      const cleanSubject = item.subject.trim().slice(0, 100);
+      const gradeId = subjectToDocId(cleanSubject);
+      const score = Math.max(0, Math.min(100, Math.round(item.score)));
+      const subjectKkm = Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            item.kkm ??
+              params.kkmBySubject?.[cleanSubject] ??
+              getDefaultKkmForSubject(cleanSubject) ??
+              params.kkm ??
+              75,
+          ),
+        ),
+      );
+      const predicate = computePredicate(score, subjectKkm);
+      const desc = `Capaian ASAS Semester Ganjil pada mata pelajaran ${cleanSubject}.`.slice(
+        0,
+        600,
+      );
+      totalScore += score;
+      gradeCount++;
+
+      ops.push((batch) => {
+        batch.set(doc(db, 'students', student.nis, 'grades', gradeId), {
+          id: gradeId,
+          nis: student.nis,
+          subject: cleanSubject,
+          teacherName: cleanTeacher,
+          kkm: subjectKkm,
+          tugas: score,
+          uh: score,
+          uts: score,
+          uas: score,
+          finalScore: score,
+          predicate,
+          description: desc,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
+
+    const avg = Number((totalScore / row.scores.length).toFixed(1));
+    ops.push((batch) => {
+      batch.set(doc(db, 'students', student.nis, 'progress', 'p-current'), {
+        id: 'p-current',
+        nis: student.nis,
+        label: 'ASAS Ganjil',
+        averageScore: avg,
+        recordedAt: serverTimestamp(),
+      });
+    });
+
+    if (params.publishToParents && !student.raporPublished) {
+      ops.push((batch) => {
+        batch.update(doc(db, 'students', student.nis), {
+          raporPublished: true,
+          raporPublishedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
+
+    if (params.publishToParents || student.raporPublished) {
+      const notifId = makeSafeId('n');
+      ops.push((batch) => {
+        batch.set(doc(db, 'students', student.nis, 'notifications', notifId), {
+          id: notifId,
+          nis: student.nis,
+          type: 'rapor',
+          title: 'Hasil ASAS Semester Ganjil Diperbarui',
+          message: `${student.homeroomTeacher} mengunggah ${row.scores.length} nilai ASAS Semester Ganjil untuk ${student.name} (Rata-rata ${avg}).`.slice(
+            0,
+            500,
+          ),
+          createdAt: serverTimestamp(),
+          read: false,
+        });
+      });
+    }
+  }
+
+  try {
+    for (let i = 0; i < ops.length; i += 350) {
+      const batch = writeBatch(db);
+      for (const apply of ops.slice(i, i + 350)) {
+        apply(batch);
+      }
+      await batch.commit();
+    }
+    return { studentCount, gradeCount };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'students/*/grades');
+  }
+}
+
 export async function saveSingleAttendance(params: {
   student: StudentRecord;
   date: string;
@@ -1301,7 +2233,9 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
     return false;
   }
 
-  const sampleStudents: Array<Omit<StudentRecord, 'raporPublishedAt'> & { raporPublishedAt: null }> = [
+  const sampleStudents: Array<
+    Omit<StudentRecord, 'raporPublishedAt' | 'activeClaimKey'>
+  > = [
     {
       nis: '2024001',
       name: 'Aisyah Putri Maharani',
@@ -1312,10 +2246,10 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
       schoolName: DEFAULT_SCHOOL_NAME,
       homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
       homeroomNote:
-        'Aisyah menunjukkan konsistensi belajar yang sangat baik di Kelas 6, aktif berdiskusi, dan memiliki sikap peduli terhadap teman sekelas.',
+        'Aisyah menunjukkan hasil ASAS Semester Ganjil yang sangat konsisten pada 10 mata pelajaran Kelas 6.',
       parentName: 'Bapak Hendra Wijaya',
-      raporPublished: false,
-      raporPublishedAt: null,
+      raporPublished: true,
+      accessCode: 'AISYAH01',
     },
     {
       nis: '2024002',
@@ -1327,10 +2261,10 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
       schoolName: DEFAULT_SCHOOL_NAME,
       homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
       homeroomNote:
-        'Bima unggul pada pelajaran Matematika dan PJOK. Perlu sedikit tambahan latihan membaca pemahaman pada Bahasa Indonesia.',
+        'Bima unggul pada hasil ASAS Matematika dan PJOK. Terus pertahankan ketekunan membaca pada Bahasa Indonesia dan BTQ.',
       parentName: 'Ibu Sari Kusuma',
-      raporPublished: false,
-      raporPublishedAt: null,
+      raporPublished: true,
+      accessCode: 'BIMA02',
     },
     {
       nis: '2024003',
@@ -1342,26 +2276,75 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
       schoolName: DEFAULT_SCHOOL_NAME,
       homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
       homeroomNote:
-        'Nadia sangat tekun mengerjakan tugas Kelas 6 tepat waktu dan memiliki ketertarikan tinggi pada percobaan IPAS.',
+        'Nadia meraih capaian ASAS Semester Ganjil yang sangat baik terutama di IPAS, Seni, dan Bahasa Inggris.',
       parentName: 'Bapak Agus Santoso',
-      raporPublished: false,
-      raporPublishedAt: null,
+      raporPublished: true,
+      accessCode: 'NADIA03',
     },
   ];
+
+  const asasSampleMatrix: Record<string, Array<{ subject: string; score: number; teacher: string; desc: string }>> = {
+    '2024001': [
+      { subject: 'PAI', score: 94, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Sangat baik dalam pemahaman akhlak terpuji dan tajwid.' },
+      { subject: 'Pancasila', score: 90, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Memahami penerapan nilai Pancasila dan musyawarah dengan sangat baik.' },
+      { subject: 'Bahasa Indonesia', score: 91, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Terampil memahami teks eksplanasi dan menyusun kalimat efektif.' },
+      { subject: 'Matematika', score: 92, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Menguasai operasi hitung pecahan, desimal, dan bangun ruang.' },
+      { subject: 'IPAS', score: 95, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Sangat teliti menjelaskan konsep energi listrik dan sistem gerak.' },
+      { subject: 'Seni', score: 89, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Kreatif dalam karya seni rupa dan prakarya tematik.' },
+      { subject: 'PJOK', score: 88, teacher: 'Bpk. Hendro Susilo, S.Pd.', desc: 'Aktif mengikuti kebugaran jasmani dan permainan bola besar.' },
+      { subject: 'Bahasa Inggris', score: 90, teacher: 'Ms. Clara Wijaya, S.Pd.', desc: 'Menguasai kosakata aktivitas harian dan kalimat sederhana.' },
+      { subject: 'Bahasa Jawa', score: 87, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Mampu membaca teks aksara Jawa dan unggah-ungguh basa dengan baik.' },
+      { subject: 'BTQ', score: 96, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Bacaan Al-Qur’an tartil dan penulisan huruf hijaiyah sangat rapi.' },
+    ],
+    '2024002': [
+      { subject: 'PAI', score: 86, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Baik dalam pemahaman materi ibadah dan kisah teladan.' },
+      { subject: 'Pancasila', score: 85, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Mampu mengidentifikasi hak dan kewajiban warga sekolah.' },
+      { subject: 'Bahasa Indonesia', score: 83, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Baik dalam memahami ide pokok bacaan.' },
+      { subject: 'Matematika', score: 91, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Cepat dan akurat menyelesaikan soal hitung campuran.' },
+      { subject: 'IPAS', score: 88, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Antusias memahami materi tata surya dan ekosistem.' },
+      { subject: 'Seni', score: 84, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Baik dalam berkarya seni musik dan rupa.' },
+      { subject: 'PJOK', score: 95, teacher: 'Bpk. Hendro Susilo, S.Pd.', desc: 'Sangat unggul pada ketangkasan dan sportivitas tim.' },
+      { subject: 'Bahasa Inggris', score: 84, teacher: 'Ms. Clara Wijaya, S.Pd.', desc: 'Berkembang baik dalam pemahaman bacaan sederhana.' },
+      { subject: 'Bahasa Jawa', score: 82, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Cukup lancar menggunakan basa krama dalam dialog.' },
+      { subject: 'BTQ', score: 88, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Kelancaran membaca surah pendek semakin meningkat.' },
+    ],
+    '2024003': [
+      { subject: 'PAI', score: 92, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Sangat baik dalam hafalan dan pemahaman hukum bacaan.' },
+      { subject: 'Pancasila', score: 91, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Aktif berdiskusi tentang persatuan dalam keberagaman.' },
+      { subject: 'Bahasa Indonesia', score: 93, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Sangat rapi dalam menyusun ringkasan dan paragraf ilmiah.' },
+      { subject: 'Matematika', score: 90, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Teliti mengerjakan soal cerita dan bangun datar.' },
+      { subject: 'IPAS', score: 96, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Capaian tertinggi pada pemahaman konsep sains terapan.' },
+      { subject: 'Seni', score: 94, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Detail dan estetika karya seni sangat menonjol.' },
+      { subject: 'PJOK', score: 89, teacher: 'Bpk. Hendro Susilo, S.Pd.', desc: 'Menguasai gerak dasar kebugaran dengan baik.' },
+      { subject: 'Bahasa Inggris', score: 93, teacher: 'Ms. Clara Wijaya, S.Pd.', desc: 'Pelafalan dan struktur kalimat sangat baik.' },
+      { subject: 'Bahasa Jawa', score: 90, teacher: DEFAULT_HOMEROOM_TEACHER, desc: 'Sangat baik dalam memahami geguritan dan aksara Jawa.' },
+      { subject: 'BTQ', score: 94, teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', desc: 'Penulisan dan bacaan tajwid sudah sangat baik.' },
+    ],
+  };
 
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'settings', 'school'), {
       schoolName: DEFAULT_SCHOOL_NAME,
       academicYear: DEFAULT_ACADEMIC_YEAR,
+      homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
       heroImageUrl: DEFAULT_HERO_IMAGE_URL,
+      latestInfo: DEFAULT_LATEST_INFO,
+      latestInfoLabel: DEFAULT_LATEST_INFO_LABEL,
+      latestInfoActive: true,
+      latestInfoSpeed: DEFAULT_LATEST_INFO_SPEED,
+      latestInfoPauseOnHover: DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+      latestInfoUpdatedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
     for (const s of sampleStudents) {
-      const claimKey = await computeStudentClaimKey(s.nis, s.birthDate);
+      const claimKey = await computeStudentClaimKey(s.nis, s.accessCode);
       batch.set(doc(db, 'students', s.nis), {
         ...s,
+        activeClaimKey: claimKey,
+        raporPublished: true,
+        raporPublishedAt: serverTimestamp(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1369,75 +2352,43 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
         nis: s.nis,
         createdAt: serverTimestamp(),
       });
-    }
 
-    // Compact sample learning scores for Aisyah (10 latest), Bima, and Nadia
-    const sampleScores: Array<{
-      id: string;
-      nis: string;
-      subject: string;
-      assessmentType: LearningScoreType;
-      title: string;
-      score: number;
-      kkm: number;
-      teacherName: string;
-      note: string;
-      date: string;
-    }> = [
-      { id: 'ls-10', nis: '2024001', subject: 'Matematika', assessmentType: 'Ulangan Harian', title: 'Operasi Hitung Campuran & Desimal', score: 92, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Langkah penyelesaian rapi dan akurat.', date: '2026-12-08' },
-      { id: 'ls-9', nis: '2024001', subject: 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', assessmentType: 'Praktik', title: 'Rangkaian Listrik Seri dan Paralel', score: 94, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Berhasil merakit rangkaian lampu paralel bersama kelompok.', date: '2026-12-07' },
-      { id: 'ls-8', nis: '2024001', subject: 'Bahasa Indonesia', assessmentType: 'Tugas', title: 'Menyusun Teks Eksplanasi Ilmiah', score: 90, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Struktur paragraf runtut dan EYD tepat.', date: '2026-12-06' },
-      { id: 'ls-7', nis: '2024001', subject: 'Bahasa Inggris', assessmentType: 'Kuis', title: 'Daily Activities & Simple Present', score: 88, kkm: 75, teacherName: 'Ms. Clara Wijaya, S.Pd.', note: 'Kosakata dan pelafalan semakin percaya diri.', date: '2026-12-05' },
-      { id: 'ls-6', nis: '2024001', subject: 'Pendidikan Agama dan Budi Pekerti', assessmentType: 'Kuis', title: 'Hafalan Surah Pendek & Tajwid', score: 95, kkm: 75, teacherName: 'Bpk. Ahmad Fauzi, S.Pd.I.', note: 'Bacaan lancar sesuai makhraj.', date: '2026-12-04' },
-      { id: 'ls-5', nis: '2024001', subject: 'Pendidikan Pancasila', assessmentType: 'Tugas', title: 'Analisis Kasus Musyawarah di Sekolah', score: 89, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Aktif memberikan pendapat saat diskusi kelas.', date: '2026-12-03' },
-      { id: 'ls-b2', nis: '2024002', subject: 'Matematika', assessmentType: 'Ulangan Harian', title: 'Operasi Hitung Campuran & Desimal', score: 89, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Teliti saat menghitung soal pecahan.', date: '2026-12-08' },
-      { id: 'ls-b1', nis: '2024002', subject: 'PJOK', assessmentType: 'Praktik', title: 'Kebugaran Jasmani & Bola Basket', score: 95, kkm: 75, teacherName: 'Bpk. Hendro Susilo, S.Pd.', note: 'Ketangkasan dan kerja sama tim sangat menonjol.', date: '2026-12-07' },
-      { id: 'ls-n2', nis: '2024003', subject: 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', assessmentType: 'Praktik', title: 'Rangkaian Listrik Seri dan Paralel', score: 96, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Laporan hasil percobaan sangat lengkap dan rapi.', date: '2026-12-08' },
-      { id: 'ls-n1', nis: '2024003', subject: 'Matematika', assessmentType: 'Ulangan Harian', title: 'Operasi Hitung Campuran & Desimal', score: 91, kkm: 75, teacherName: DEFAULT_HOMEROOM_TEACHER, note: 'Menguasai soal cerita dengan sangat baik.', date: '2026-12-07' },
-    ];
-
-    for (const sc of sampleScores) {
-      batch.set(doc(db, 'students', sc.nis, 'learningScores', sc.id), {
-        ...sc,
-        createdAt: serverTimestamp(),
-      });
-    }
-
-    // Draft rapor grades (hidden from parents until teacher clicks Publish Rapor)
-    const sampleGrades = [
-      { nis: '2024001', subject: 'Matematika', teacherName: DEFAULT_HOMEROOM_TEACHER, kkm: 75, tugas: 90, uh: 86, uts: 88, uas: 92, description: 'Sangat menguasai operasi hitung pecahan, desimal, dan bangun ruang dengan teliti.' },
-      { nis: '2024001', subject: 'Bahasa Indonesia', teacherName: DEFAULT_HOMEROOM_TEACHER, kkm: 75, tugas: 92, uh: 88, uts: 85, uas: 90, description: 'Terampil menyusun teks laporan hasil pengamatan dan membaca pemahaman secara runtut.' },
-      { nis: '2024001', subject: 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', teacherName: DEFAULT_HOMEROOM_TEACHER, kkm: 75, tugas: 91, uh: 89, uts: 90, uas: 94, description: 'Mampu menjelaskan sistem gerak manusia, energi, serta keragaman budaya Indonesia.' },
-      { nis: '2024002', subject: 'Matematika', teacherName: DEFAULT_HOMEROOM_TEACHER, kkm: 75, tugas: 88, uh: 85, uts: 87, uas: 90, description: 'Mampu menyelesaikan soal operasi bilangan bulat dan luas lingkaran dengan cepat.' },
-      { nis: '2024003', subject: 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', teacherName: DEFAULT_HOMEROOM_TEACHER, kkm: 75, tugas: 94, uh: 92, uts: 91, uas: 95, description: 'Sangat unggul dalam memahami konsep tata surya dan pelestarian lingkungan.' },
-    ];
-    for (const g of sampleGrades) {
-      const id = subjectToDocId(g.subject);
-      const finalScore = computeFinalScore(g.tugas, g.uh, g.uts, g.uas);
-      batch.set(doc(db, 'students', g.nis, 'grades', id), {
-        id,
-        nis: g.nis,
-        subject: g.subject,
-        teacherName: g.teacherName,
-        kkm: g.kkm,
-        tugas: g.tugas,
-        uh: g.uh,
-        uts: g.uts,
-        uas: g.uas,
-        finalScore,
-        predicate: computePredicate(finalScore),
-        description: g.description,
-        updatedAt: serverTimestamp(),
-      });
+      const items = asasSampleMatrix[s.nis] ?? [];
+      for (const item of items) {
+        const id = subjectToDocId(item.subject);
+        const itemKkm = getDefaultKkmForSubject(item.subject);
+        batch.set(doc(db, 'students', s.nis, 'grades', id), {
+          id,
+          nis: s.nis,
+          subject: item.subject,
+          teacherName: item.teacher,
+          kkm: itemKkm,
+          tugas: item.score,
+          uh: item.score,
+          uts: item.score,
+          uas: item.score,
+          finalScore: item.score,
+          predicate: computePredicate(item.score, itemKkm),
+          description: item.desc,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
     // Initial progress & attendance
     for (const s of sampleStudents) {
+      const items = asasSampleMatrix[s.nis] ?? [];
+      const avg =
+        items.length > 0
+          ? Number(
+              (items.reduce((acc, i) => acc + i.score, 0) / items.length).toFixed(1),
+            )
+          : 90;
       batch.set(doc(db, 'students', s.nis, 'progress', 'p-current'), {
         id: 'p-current',
         nis: s.nis,
-        label: 'Des',
-        averageScore: s.nis === '2024001' ? 91.2 : s.nis === '2024002' ? 88.5 : 93.5,
+        label: 'ASAS Ganjil',
+        averageScore: avg,
         recordedAt: serverTimestamp(),
       });
       batch.set(doc(db, 'students', s.nis, 'attendance', '2026-12-08'), {
@@ -1463,10 +2414,10 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
     }> = [
       { id: 's-1', day: 'Senin', startTime: '07:45', endTime: '09:15', subject: 'Matematika', teacher: DEFAULT_HOMEROOM_TEACHER, room: 'Ruang Kelas 6' },
       { id: 's-2', day: 'Senin', startTime: '09:35', endTime: '11:05', subject: 'Bahasa Indonesia', teacher: DEFAULT_HOMEROOM_TEACHER, room: 'Ruang Kelas 6' },
-      { id: 's-3', day: 'Selasa', startTime: '07:15', endTime: '08:45', subject: 'Ilmu Pengetahuan Alam dan Sosial (IPAS)', teacher: DEFAULT_HOMEROOM_TEACHER, room: 'Ruang Kelas 6' },
+      { id: 's-3', day: 'Selasa', startTime: '07:15', endTime: '08:45', subject: 'IPAS', teacher: DEFAULT_HOMEROOM_TEACHER, room: 'Ruang Kelas 6' },
       { id: 's-4', day: 'Rabu', startTime: '07:15', endTime: '08:45', subject: 'PJOK', teacher: 'Bpk. Hendro Susilo, S.Pd.', room: 'Lapangan Sekolah' },
       { id: 's-5', day: 'Kamis', startTime: '10:35', endTime: '12:00', subject: 'Bahasa Inggris', teacher: 'Ms. Clara Wijaya, S.Pd.', room: 'Ruang Kelas 6' },
-      { id: 's-6', day: 'Jumat', startTime: '07:15', endTime: '08:30', subject: 'Jumat Sehat & Literasi Kelas 6', teacher: DEFAULT_HOMEROOM_TEACHER, room: 'Perpustakaan' },
+      { id: 's-6', day: 'Jumat', startTime: '07:15', endTime: '08:30', subject: 'PAI & BTQ', teacher: 'Bpk. Ahmad Fauzi, S.Pd.I.', room: 'Ruang Kelas 6' },
     ];
     for (const sc of sampleSchedule) {
       batch.set(doc(db, 'schedules', sc.id), {
@@ -1484,7 +2435,7 @@ export async function seedInitialSchoolData(teacherUid: string): Promise<boolean
       senderUid: teacherUid,
       category: 'Konsultasi',
       content:
-        'Selamat pagi Bapak Hendra, nilai pembelajaran Aisyah di Kelas 6 sudah diperbarui. Silakan dicek pada menu 10 Nilai Masuk.',
+        'Selamat pagi Bapak Hendra, hasil nilai ASAS Semester Ganjil Aisyah untuk 10 mata pelajaran Kelas 6 sudah diterbitkan. Silakan dicek pada menu Hasil ASAS.',
       createdAt: serverTimestamp(),
     });
 

@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
-import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onIdTokenChanged, signInAnonymously, signOut, type User } from 'firebase/auth';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginView } from './components/LoginView';
 import { ParentDashboard } from './components/ParentDashboard';
@@ -14,6 +14,7 @@ import {
   checkIsTeacherUser,
   getLinkedParentNis,
   unlinkParentChild,
+  verifyAndLinkChildWithCode,
 } from './services/firestoreSchool';
 
 type ResolvedSession =
@@ -24,36 +25,65 @@ type ResolvedSession =
 
 function AppContent() {
   const [session, setSession] = useState<ResolvedSession>({ kind: 'loading' });
+  const [revokedNotice, setRevokedNotice] = useState<string | null>(null);
+  const [teacherSessionNotice, setTeacherSessionNotice] = useState<string | null>(null);
+  const linkingParentRef = useRef(false);
+  const signingOutRef = useRef(false);
+  const currentKindRef = useRef<ResolvedSession['kind']>('loading');
+  const currentUidRef = useRef<string | null>(null);
+  currentKindRef.current = session.kind;
+  currentUidRef.current =
+    session.kind === 'teacher' || session.kind === 'parent'
+      ? session.user.uid
+      : session.kind === 'login'
+      ? session.user?.uid ?? null
+      : null;
 
   useEffect(() => {
     let active = true;
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
-      if (!active) return;
+    const unsubscribe = onIdTokenChanged(auth, async (currentUser) => {
+      if (!active || linkingParentRef.current || signingOutRef.current) return;
       if (!currentUser) {
         setSession({ kind: 'login', user: null });
         return;
       }
 
-      setSession({ kind: 'loading' });
+      const sameActiveSession =
+        (currentKindRef.current === 'teacher' || currentKindRef.current === 'parent') &&
+        currentUidRef.current === currentUser.uid;
+
+      if (currentKindRef.current !== 'login' && !sameActiveSession) {
+        setSession({ kind: 'loading' });
+      }
       try {
         const isTeacher = await checkIsTeacherUser(currentUser);
-        if (!active) return;
+        if (!active || signingOutRef.current) return;
         if (isTeacher) {
+          setRevokedNotice(null);
+          setTeacherSessionNotice(null);
           setSession({ kind: 'teacher', user: currentUser });
           return;
         }
 
         const linkedNis = await getLinkedParentNis(currentUser.uid);
-        if (!active) return;
+        if (!active || signingOutRef.current) return;
         if (linkedNis) {
+          setRevokedNotice(null);
+          setTeacherSessionNotice(null);
           setSession({ kind: 'parent', user: currentUser, nis: linkedNis });
         } else {
-          setSession({ kind: 'login', user: currentUser });
+          setSession({
+            kind: 'login',
+            user: currentUser.isAnonymous ? null : currentUser,
+          });
         }
       } catch (err) {
         console.error('Failed to resolve user role:', err);
         if (active) {
-          setSession({ kind: 'login', user: currentUser });
+          setSession({
+            kind: 'login',
+            user: currentUser.isAnonymous ? null : currentUser,
+          });
         }
       }
     });
@@ -64,17 +94,107 @@ function AppContent() {
     };
   }, []);
 
+  async function handleParentCredentialLogin(nis: string, accessCode: string) {
+    linkingParentRef.current = true;
+    setRevokedNotice(null);
+    setTeacherSessionNotice(null);
+    try {
+      if (auth.currentUser && !auth.currentUser.isAnonymous) {
+        await signOut(auth);
+      }
+
+      let activeUser = auth.currentUser;
+      if (!activeUser) {
+        try {
+          const cred = await signInAnonymously(auth);
+          activeUser = cred.user;
+        } catch (err) {
+          const code = (err as { code?: string })?.code ?? '';
+          if (
+            code === 'auth/operation-not-allowed' ||
+            code === 'auth/admin-restricted-operation'
+          ) {
+            throw new Error(
+              'Metode login "Anonymous" belum diaktifkan di Firebase Console, sehingga login orang tua tanpa Google belum dapat dijalankan.',
+            );
+          }
+          if (code === 'auth/network-request-failed') {
+            throw new Error('Koneksi internet bermasalah saat menghubungi server autentikasi.');
+          }
+          throw new Error('Gagal membuat sesi aman ke server. Coba lagi beberapa saat.');
+        }
+      }
+
+      const linkedNis = await verifyAndLinkChildWithCode(
+        activeUser.uid,
+        nis,
+        accessCode,
+      );
+      setSession({ kind: 'parent', user: activeUser, nis: linkedNis });
+    } finally {
+      linkingParentRef.current = false;
+    }
+  }
+
   async function handleLogout() {
-    await signOut(auth);
+    signingOutRef.current = true;
+    setRevokedNotice(null);
+    setTeacherSessionNotice(null);
     setSession({ kind: 'login', user: null });
+    await new Promise((resolve) => window.setTimeout(resolve, 40));
+    try {
+      await signOut(auth);
+    } finally {
+      signingOutRef.current = false;
+    }
   }
 
   async function handleSwitchChild() {
     if (session.kind !== 'parent') return;
-    const currentUser = session.user;
-    await unlinkParentChild(currentUser.uid);
-    setSession({ kind: 'login', user: currentUser });
+    const uid = session.user.uid;
+    setRevokedNotice(null);
+    setTeacherSessionNotice(null);
+    setSession({ kind: 'login', user: null });
+    await new Promise((resolve) => window.setTimeout(resolve, 40));
+    try {
+      await unlinkParentChild(uid);
+    } catch {
+      // Ignore cleanup error if link already invalidated
+    }
   }
+
+  const handleParentAccessRevoked = useCallback(async () => {
+    const current = auth.currentUser;
+    setRevokedNotice(
+      'Kode unik anak telah diperbarui oleh wali kelas. Silakan masuk ulang menggunakan NIS dan kode unik terbaru.',
+    );
+    setSession({ kind: 'login', user: null });
+    await new Promise((resolve) => window.setTimeout(resolve, 40));
+    if (current) {
+      try {
+        await unlinkParentChild(current.uid);
+      } catch {
+        // Ignore cleanup error
+      }
+    }
+  }, []);
+
+  const handleTeacherSessionInvalidated = useCallback(async () => {
+    if (signingOutRef.current) return;
+    signingOutRef.current = true;
+    setTeacherSessionNotice(
+      'Sesi Wali Kelas berakhir atau diperbarui dari tab/perangkat lain. Silakan login kembali.',
+    );
+    setSession({ kind: 'login', user: null });
+    await new Promise((resolve) => window.setTimeout(resolve, 40));
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore cleanup sign-out errors
+    } finally {
+      signingOutRef.current = false;
+    }
+  }, []);
 
   if (session.kind === 'loading') {
     return (
@@ -88,7 +208,13 @@ function AppContent() {
   }
 
   if (session.kind === 'teacher') {
-    return <TeacherPortal user={session.user} onLogout={handleLogout} />;
+    return (
+      <TeacherPortal
+        user={session.user}
+        onLogout={handleLogout}
+        onSessionInvalidated={handleTeacherSessionInvalidated}
+      />
+    );
   }
 
   if (session.kind === 'parent') {
@@ -97,6 +223,7 @@ function AppContent() {
         user={session.user}
         nis={session.nis}
         onSwitchChild={handleSwitchChild}
+        onAccessRevoked={handleParentAccessRevoked}
         onLogout={handleLogout}
       />
     );
@@ -104,16 +231,15 @@ function AppContent() {
 
   return (
     <LoginView
-      user={session.user}
-      onParentLinked={(nis) => {
-        if (session.user) {
-          setSession({ kind: 'parent', user: session.user, nis });
-        }
-      }}
+      teacherUser={session.user}
+      parentNotice={revokedNotice}
+      teacherSessionNotice={teacherSessionNotice}
+      onParentLogin={handleParentCredentialLogin}
       onTeacherAuthenticated={(user) => {
+        setRevokedNotice(null);
+        setTeacherSessionNotice(null);
         setSession({ kind: 'teacher', user });
       }}
-      onLogout={handleLogout}
     />
   );
 }

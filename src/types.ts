@@ -44,6 +44,8 @@ export interface StudentRecord {
   parentName: string;
   raporPublished: boolean;
   raporPublishedAt: string | null;
+  accessCode: string;
+  activeClaimKey: string;
 }
 
 export interface SubjectGrade {
@@ -124,10 +126,19 @@ export interface ParentDashboardPayload {
   notifications: AppNotification[];
 }
 
+export type RunningTextSpeed = 'lambat' | 'sedang' | 'cepat';
+
 export interface SchoolSettings {
   schoolName: string;
   academicYear: string;
   heroImageUrl: string;
+  homeroomTeacher: string;
+  latestInfo: string;
+  latestInfoLabel: string;
+  latestInfoActive: boolean;
+  latestInfoSpeed: RunningTextSpeed;
+  latestInfoPauseOnHover: boolean;
+  latestInfoUpdatedAt: string | null;
 }
 
 export interface DemoHint {

@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { mapGradesToAsasSlots } from '../constants/asasSubjects';
 import type { AttendanceRecord, StudentRecord, SubjectGrade } from '../types';
 
 function formatIndonesianDate(isoDate: string): string {
@@ -41,7 +42,7 @@ export function downloadReportCardPdf(
   doc.text(student.schoolName.toUpperCase(), pageWidth / 2, 18, { align: 'center' });
 
   doc.setFontSize(11);
-  doc.text('LAPORAN HASIL BELAJAR SISWA (RAPOR DIGITAL)', pageWidth / 2, 24, {
+  doc.text('LAPORAN HASIL ASAS SEMESTER GANJIL', pageWidth / 2, 24, {
     align: 'center',
   });
 
@@ -75,7 +76,7 @@ export function downloadReportCardPdf(
     ['Orang Tua / Wali', `: ${student.parentName}`],
   ];
 
-  let y = 42;
+  const y = 42;
   leftLabels.forEach(([label, val], idx) => {
     doc.setFont('helvetica', 'bold');
     doc.text(label, 14, y + idx * 6);
@@ -90,37 +91,52 @@ export function downloadReportCardPdf(
     doc.text(val, 145, y + idx * 6);
   });
 
-  // Grades Table
+  // Canonical 10 ASAS Subjects Table
+  const slots = mapGradesToAsasSlots(grades);
+  const filledScores = slots
+    .map((s) => s.grade?.finalScore ?? null)
+    .filter((v): v is number => v !== null);
   const avgScore =
-    grades.length > 0
-      ? (grades.reduce((acc, g) => acc + g.finalScore, 0) / grades.length).toFixed(1)
+    filledScores.length > 0
+      ? (filledScores.reduce((acc, s) => acc + s, 0) / filledScores.length).toFixed(1)
       : '0.0';
 
-  const tableRows = grades.map((g, index) => [
-    String(index + 1),
-    g.subject,
-    String(g.kkm),
-    String(g.tugas),
-    String(g.uh),
-    String(g.uts),
-    String(g.uas),
-    String(g.finalScore),
-    g.predicate,
-    g.finalScore >= g.kkm ? 'Tuntas' : 'Perlu Bimbingan',
-  ]);
+  const tableRows = slots.map(({ def, grade }, index) => {
+    const kkm = grade?.kkm ?? def.defaultKkm;
+    if (!grade) {
+      return [
+        String(index + 1),
+        def.code,
+        String(kkm),
+        '-',
+        '-',
+        'Belum Diinput',
+        '-',
+      ];
+    }
+    return [
+      String(index + 1),
+      def.code,
+      String(kkm),
+      String(grade.finalScore),
+      grade.predicate,
+      grade.finalScore >= kkm ? 'Tuntas' : 'Perlu Bimbingan',
+      grade.description || '-',
+    ];
+  });
 
   autoTable(doc, {
     startY: 64,
     head: [
-      ['No', 'Mata Pelajaran', 'KKM', 'Tugas', 'UH', 'UTS', 'UAS', 'Akhir', 'Pred', 'Keterangan'],
+      ['No', 'Mata Pelajaran', 'KKM', 'Nilai ASAS', 'Predikat', 'Keterangan', 'Catatan Capaian'],
     ],
     body: tableRows,
-    foot: [['', 'Rata-Rata Nilai Keseluruhan', '', '', '', '', '', avgScore, '', '']],
+    foot: [['', 'Rata-Rata Nilai ASAS Semester Ganjil', '', avgScore, '', '', '']],
     theme: 'grid',
     styles: {
       font: 'helvetica',
-      fontSize: 8.5,
-      cellPadding: 2.5,
+      fontSize: 8.2,
+      cellPadding: 2.3,
       textColor: [15, 23, 42],
       lineColor: [203, 213, 225],
       lineWidth: 0.2,
@@ -138,15 +154,12 @@ export function downloadReportCardPdf(
     },
     columnStyles: {
       0: { halign: 'center', cellWidth: 9 },
-      1: { halign: 'left', cellWidth: 46 },
+      1: { halign: 'left', cellWidth: 34 },
       2: { halign: 'center', cellWidth: 12 },
-      3: { halign: 'center', cellWidth: 13 },
-      4: { halign: 'center', cellWidth: 12 },
-      5: { halign: 'center', cellWidth: 12 },
-      6: { halign: 'center', cellWidth: 12 },
-      7: { halign: 'center', cellWidth: 14, fontStyle: 'bold' },
-      8: { halign: 'center', cellWidth: 12, fontStyle: 'bold' },
-      9: { halign: 'center', cellWidth: 30 },
+      3: { halign: 'center', cellWidth: 18, fontStyle: 'bold' },
+      4: { halign: 'center', cellWidth: 15, fontStyle: 'bold' },
+      5: { halign: 'center', cellWidth: 26 },
+      6: { halign: 'left', cellWidth: 68 },
     },
   });
 
@@ -230,5 +243,5 @@ export function downloadReportCardPdf(
   doc.text(student.homeroomTeacher, pageWidth - 78, signY + 26);
 
   const safeName = student.name.replace(/[^a-zA-Z0-9]+/g, '_');
-  doc.save(`Rapor_${student.nis}_${safeName}.pdf`);
+  doc.save(`Hasil_ASAS_Ganjil_${student.nis}_${safeName}.pdf`);
 }

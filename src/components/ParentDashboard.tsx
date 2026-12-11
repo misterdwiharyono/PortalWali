@@ -18,42 +18,46 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  MAX_PARENT_LEARNING_SCORES,
+  DEFAULT_HOMEROOM_TEACHER,
+  DEFAULT_SCHOOL_SETTINGS,
   markNotificationsRead,
+  normalizeLegacyTeacherText,
   sendParentMessage,
   subscribeAttendance,
   subscribeClassSchedule,
   subscribeGrades,
-  subscribeLearningScores,
   subscribeMessages,
   subscribeNotifications,
   subscribeProgressHistory,
+  subscribeSchoolSettings,
   subscribeStudentRecord,
 } from '../services/firestoreSchool';
+import { ASAS_SUBJECTS, mapGradesToAsasSlots } from '../constants/asasSubjects';
 import type {
   AppNotification,
   AttendanceRecord,
   AttendanceStatus,
   DayOfWeek,
   LearningProgressPoint,
-  LearningScoreEntry,
   MessageCategory,
   ParentTeacherMessage,
   ScheduleItem,
+  SchoolSettings,
   StudentRecord,
   SubjectGrade,
 } from '../types';
 import { downloadReportCardPdf } from '../utils/pdfExport';
+import { LatestInfoTicker } from './LatestInfoTicker';
 import { LearningProgressChart } from './LearningProgressChart';
 import { SubjectScoreCards } from './SubjectScoreCards';
 
 type ParentTab = 'overview' | 'grades' | 'progress' | 'schedule' | 'messages';
-type GradesSubTab = 'learning' | 'rapor';
 
 interface ParentDashboardProps {
   user: User;
   nis: string;
   onSwitchChild: () => Promise<void>;
+  onAccessRevoked: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -138,16 +142,19 @@ export function ParentDashboard({
   user,
   nis,
   onSwitchChild,
+  onAccessRevoked,
   onLogout,
 }: ParentDashboardProps) {
   const [student, setStudent] = useState<StudentRecord | null>(null);
-  const [learningScores, setLearningScores] = useState<LearningScoreEntry[]>([]);
   const [grades, setGrades] = useState<SubjectGrade[]>([]);
   const [progressHistory, setProgressHistory] = useState<LearningProgressPoint[]>([]);
   const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
   const [schedule, setSchedule] = useState<ScheduleItem[]>([]);
   const [messages, setMessages] = useState<ParentTeacherMessage[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [schoolSettings, setSchoolSettings] = useState<SchoolSettings>(
+    DEFAULT_SCHOOL_SETTINGS,
+  );
 
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<ParentTab>('overview');
@@ -159,8 +166,7 @@ export function ParentDashboard({
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const initialNotifLoadedRef = useRef(false);
 
-  // Grades & Learning Scores view state
-  const [gradesSubTab, setGradesSubTab] = useState<GradesSubTab>('learning');
+  // ASAS Grades view state
   const [gradeSearch, setGradeSearch] = useState('');
   const [gradeFilter, setGradeFilter] = useState<'all' | 'passed' | 'review'>('all');
 
@@ -181,47 +187,56 @@ export function ParentDashboard({
     seenNotifIdsRef.current = new Set();
     setLoading(true);
 
-    const unsubStudent = subscribeStudentRecord(nis, (rec) => {
-      setStudent(rec);
-      setLoading(false);
-    });
-    const unsubScores = subscribeLearningScores(
+    let revokedTriggered = false;
+    const handleDenied = () => {
+      if (revokedTriggered) return;
+      revokedTriggered = true;
+      void onAccessRevoked();
+    };
+
+    const unsubStudent = subscribeStudentRecord(
       nis,
-      MAX_PARENT_LEARNING_SCORES,
-      setLearningScores,
+      (rec) => {
+        setStudent(rec);
+        setLoading(false);
+      },
+      handleDenied,
     );
-    const unsubProgress = subscribeProgressHistory(nis, setProgressHistory);
-    const unsubAtt = subscribeAttendance(nis, setAttendance);
-    const unsubMsgs = subscribeMessages(nis, setMessages);
-    const unsubNotifs = subscribeNotifications(nis, (list) => {
-      setNotifications(list);
-      if (!initialNotifLoadedRef.current) {
-        initialNotifLoadedRef.current = true;
+    const unsubProgress = subscribeProgressHistory(nis, setProgressHistory, handleDenied);
+    const unsubAtt = subscribeAttendance(nis, setAttendance, handleDenied);
+    const unsubMsgs = subscribeMessages(nis, setMessages, handleDenied);
+    const unsubNotifs = subscribeNotifications(
+      nis,
+      (list) => {
+        setNotifications(list);
+        if (!initialNotifLoadedRef.current) {
+          initialNotifLoadedRef.current = true;
+          for (const n of list) {
+            seenNotifIdsRef.current.add(n.id);
+          }
+          return;
+        }
+        const newestUnread = list.find(
+          (n) => !n.read && !seenNotifIdsRef.current.has(n.id),
+        );
         for (const n of list) {
           seenNotifIdsRef.current.add(n.id);
         }
-        return;
-      }
-      const newestUnread = list.find(
-        (n) => !n.read && !seenNotifIdsRef.current.has(n.id),
-      );
-      for (const n of list) {
-        seenNotifIdsRef.current.add(n.id);
-      }
-      if (newestUnread) {
-        setLiveToast(newestUnread);
-        if (toastTimerRef.current) {
-          window.clearTimeout(toastTimerRef.current);
+        if (newestUnread) {
+          setLiveToast(newestUnread);
+          if (toastTimerRef.current) {
+            window.clearTimeout(toastTimerRef.current);
+          }
+          toastTimerRef.current = window.setTimeout(() => {
+            setLiveToast(null);
+          }, 6500);
         }
-        toastTimerRef.current = window.setTimeout(() => {
-          setLiveToast(null);
-        }, 6500);
-      }
-    });
+      },
+      handleDenied,
+    );
 
     return () => {
       unsubStudent();
-      unsubScores();
       unsubProgress();
       unsubAtt();
       unsubMsgs();
@@ -230,7 +245,11 @@ export function ParentDashboard({
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [user?.uid, nis]);
+  }, [user?.uid, nis, onAccessRevoked]);
+
+  useEffect(() => {
+    return subscribeSchoolSettings(setSchoolSettings);
+  }, []);
 
   // Strict Firestore Rapor Gate: only subscribe to official grades when raporPublished === true
   const raporPublished = Boolean(student?.raporPublished);
@@ -242,16 +261,20 @@ export function ParentDashboard({
       setGrades([]);
       return;
     }
-    return subscribeGrades(nis, setGrades);
-  }, [user?.uid, nis, raporPublished]);
+    return subscribeGrades(nis, setGrades, () => {
+      void onAccessRevoked();
+    });
+  }, [user?.uid, nis, raporPublished, onAccessRevoked]);
 
   useEffect(() => {
     if (!user?.uid || !studentClassName) {
       setSchedule([]);
       return;
     }
-    return subscribeClassSchedule(studentClassName, setSchedule);
-  }, [user?.uid, studentClassName]);
+    return subscribeClassSchedule(studentClassName, setSchedule, () => {
+      void onAccessRevoked();
+    });
+  }, [user?.uid, studentClassName, onAccessRevoked]);
 
   async function handleMarkAllRead() {
     const unreadIds = notifications.filter((n) => !n.read).map((n) => n.id);
@@ -294,20 +317,33 @@ export function ParentDashboard({
     [notifications],
   );
 
-  const learningAverage = useMemo(() => {
-    if (learningScores.length === 0) return 0;
-    return learningScores.reduce((acc, item) => acc + item.score, 0) / learningScores.length;
-  }, [learningScores]);
+  const asasSlots = useMemo(() => mapGradesToAsasSlots(grades), [grades]);
+
+  const filledAsasGrades = useMemo(
+    () => asasSlots.map((s) => s.grade).filter((g): g is SubjectGrade => g !== null),
+    [asasSlots],
+  );
 
   const averageScore = useMemo(() => {
-    if (!raporPublished || grades.length === 0) return 0;
-    return grades.reduce((acc, g) => acc + g.finalScore, 0) / grades.length;
-  }, [raporPublished, grades]);
+    if (!raporPublished || filledAsasGrades.length === 0) return 0;
+    return (
+      filledAsasGrades.reduce((acc, g) => acc + g.finalScore, 0) /
+      filledAsasGrades.length
+    );
+  }, [raporPublished, filledAsasGrades]);
 
   const passedSubjectsCount = useMemo(() => {
     if (!raporPublished) return 0;
-    return grades.filter((g) => g.finalScore >= g.kkm).length;
-  }, [raporPublished, grades]);
+    return filledAsasGrades.filter((g) => g.finalScore >= g.kkm).length;
+  }, [raporPublished, filledAsasGrades]);
+
+  const latestAsasUpdate = useMemo(() => {
+    if (filledAsasGrades.length === 0) return raporPublishedAt;
+    return filledAsasGrades.reduce(
+      (max, g) => (g.updatedAt > max ? g.updatedAt : max),
+      '',
+    );
+  }, [filledAsasGrades, raporPublishedAt]);
 
   const attendanceStats = useMemo(() => {
     const hadir = attendance.filter((a) => a.status === 'Hadir').length;
@@ -319,17 +355,24 @@ export function ParentDashboard({
     return { hadir, izin, sakit, alpha, total, rate };
   }, [attendance]);
 
-  const filteredGrades = useMemo(() => {
-    return grades.filter((g) => {
+  const filteredAsasSlots = useMemo(() => {
+    const q = gradeSearch.trim().toLowerCase();
+    return asasSlots.filter(({ def, grade }) => {
       const matchesQuery =
-        g.subject.toLowerCase().includes(gradeSearch.toLowerCase()) ||
-        g.teacherName.toLowerCase().includes(gradeSearch.toLowerCase());
+        !q ||
+        def.code.toLowerCase().includes(q) ||
+        def.fullName.toLowerCase().includes(q) ||
+        (grade?.teacherName.toLowerCase().includes(q) ?? false);
       if (!matchesQuery) return false;
-      if (gradeFilter === 'passed') return g.finalScore >= g.kkm;
-      if (gradeFilter === 'review') return g.finalScore < g.kkm;
+      if (gradeFilter === 'passed') {
+        return grade !== null && grade.finalScore >= grade.kkm;
+      }
+      if (gradeFilter === 'review') {
+        return grade !== null && grade.finalScore < grade.kkm;
+      }
       return true;
     });
-  }, [grades, gradeSearch, gradeFilter]);
+  }, [asasSlots, gradeSearch, gradeFilter]);
 
   const daySchedule = useMemo(() => {
     return schedule
@@ -400,8 +443,8 @@ export function ParentDashboard({
             {(
               [
                 ['overview', 'Ringkasan'],
-                ['grades', 'Nilai & Rapor'],
-                ['progress', 'Grafik Belajar'],
+                ['grades', 'Hasil ASAS'],
+                ['progress', 'Grafik ASAS'],
                 ['schedule', 'Jadwal & Absensi'],
                 ['messages', 'Pesan Guru'],
               ] as [ParentTab, string][]
@@ -429,8 +472,8 @@ export function ParentDashboard({
             disabled={!raporPublished}
             title={
               raporPublished
-                ? 'Unduh rapor nilai resmi dalam format PDF'
-                : 'Rapor PDF tersedia setelah dipublikasikan oleh wali kelas'
+                ? 'Unduh hasil nilai ASAS Semester Ganjil dalam format PDF'
+                : 'Hasil ASAS PDF tersedia setelah dipublikasikan oleh wali kelas'
             }
             onClick={() => {
               if (raporPublished) {
@@ -440,7 +483,7 @@ export function ParentDashboard({
             className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>{raporPublished ? 'Unduh Rapor PDF' : 'Rapor Belum Terbit'}</span>
+            <span>{raporPublished ? 'Unduh Hasil ASAS PDF' : 'ASAS Belum Terbit'}</span>
           </button>
         </div>
 
@@ -449,7 +492,7 @@ export function ParentDashboard({
           {(
             [
               ['overview', 'Ringkasan'],
-              ['grades', 'Nilai & Rapor'],
+              ['grades', 'Hasil ASAS'],
               ['progress', 'Grafik'],
               ['schedule', 'Jadwal & Absensi'],
               ['messages', 'Pesan Guru'],
@@ -470,6 +513,25 @@ export function ParentDashboard({
           ))}
         </div>
       </header>
+
+      {schoolSettings.latestInfoActive && schoolSettings.latestInfo.trim() && (
+        <section
+          aria-label="Pengumuman penting di bagian atas dashboard"
+          className="bg-amber-300 border-b border-amber-400"
+        >
+          <div className="max-w-7xl mx-auto px-0 sm:px-6">
+            <LatestInfoTicker
+              label={schoolSettings.latestInfoLabel}
+              text={schoolSettings.latestInfo}
+              updatedAt={schoolSettings.latestInfoUpdatedAt}
+              defaultSpeed={schoolSettings.latestInfoSpeed}
+              pauseOnHover={schoolSettings.latestInfoPauseOnHover}
+              variant="dashboard"
+              readOnly
+            />
+          </div>
+        </section>
+      )}
 
       {/* Workspace Student Context & Notification Strip */}
       <div className="bg-white border-b border-slate-200">
@@ -578,7 +640,9 @@ export function ParentDashboard({
                             </span>
                           )}
                         </div>
-                        <p className="mt-1 text-slate-600 leading-relaxed">{n.message}</p>
+                        <p className="mt-1 text-slate-600 leading-relaxed">
+                          {normalizeLegacyTeacherText(n.message, student.homeroomTeacher)}
+                        </p>
                         <div className="mt-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
                           {formatDateTimeId(n.createdAt)}
                         </div>
@@ -601,16 +665,14 @@ export function ParentDashboard({
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="text-xs font-semibold text-blue-300">{liveToast.title}</div>
-              <p className="mt-1 text-xs text-slate-200 leading-relaxed">{liveToast.message}</p>
+              <p className="mt-1 text-xs text-slate-200 leading-relaxed">
+                {normalizeLegacyTeacherText(liveToast.message, student.homeroomTeacher)}
+              </p>
               <button
                 type="button"
                 onClick={() => {
-                  if (liveToast.type === 'rapor') {
+                  if (liveToast.type === 'rapor' || liveToast.type === 'grade') {
                     setActiveTab('grades');
-                    setGradesSubTab('rapor');
-                  } else if (liveToast.type === 'grade') {
-                    setActiveTab('grades');
-                    setGradesSubTab('learning');
                   } else if (liveToast.type === 'attendance') {
                     setActiveTab('schedule');
                   } else if (liveToast.type === 'message') {
@@ -642,8 +704,8 @@ export function ParentDashboard({
             {student.schoolName} · Akses Orang Tua ({student.parentName}) — Nilai dan absensi dikelola langsung oleh wali kelas.
           </span>
           <span className="font-mono tabular-nums text-slate-400">
-            Pembaruan nilai terakhir:{' '}
-            {learningScores[0] ? formatDateTimeId(learningScores[0].createdAt) : '-'}
+            Pembaruan hasil ASAS terakhir:{' '}
+            {latestAsasUpdate ? formatDateTimeId(latestAsasUpdate) : '-'}
           </span>
         </div>
 
@@ -652,19 +714,25 @@ export function ParentDashboard({
           <div className="space-y-7">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs text-slate-500">Rata-Rata 10 Nilai Masuk</div>
+                <div className="text-xs text-slate-500">Rata-Rata ASAS Ganjil</div>
                 <div className="mt-2 font-display text-2xl font-semibold text-slate-900 font-mono tabular-nums">
-                  {learningScores.length > 0 ? learningAverage.toFixed(1) : '-'}
+                  {raporPublished && filledAsasGrades.length > 0
+                    ? averageScore.toFixed(1)
+                    : 'Belum Terbit'}
                 </div>
                 <div className="mt-1 text-xs text-slate-500">
-                  Menampilkan {learningScores.length} nilai pembelajaran terbaru
+                  {raporPublished
+                    ? `${filledAsasGrades.length} dari ${ASAS_SUBJECTS.length} mapel ASAS terisi`
+                    : 'Menunggu dipublikasikan wali kelas'}
                 </div>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl p-5">
-                <div className="text-xs text-slate-500">Status Rapor Semester</div>
+                <div className="text-xs text-slate-500">Ketuntasan Mapel ASAS</div>
                 <div className="mt-2 font-display text-2xl font-semibold text-slate-900 font-mono tabular-nums">
-                  {raporPublished ? averageScore.toFixed(1) : 'Belum Terbit'}
+                  {raporPublished
+                    ? `${passedSubjectsCount} / ${ASAS_SUBJECTS.length}`
+                    : '-'}
                 </div>
                 <div
                   className={`mt-1 text-xs ${
@@ -672,8 +740,8 @@ export function ParentDashboard({
                   }`}
                 >
                   {raporPublished
-                    ? `${passedSubjectsCount} / ${grades.length} mapel tuntas KKM`
-                    : 'Menunggu dipublikasikan wali kelas'}
+                    ? 'Mata pelajaran tuntas KKM masing-masing'
+                    : 'Menunggu publikasi hasil ASAS'}
                 </div>
               </div>
 
@@ -703,13 +771,9 @@ export function ParentDashboard({
               <div className="lg:col-span-7">
                 <SubjectScoreCards
                   grades={grades}
-                  learningScores={learningScores}
                   raporPublished={raporPublished}
                   progressHistory={progressHistory}
-                  onOpenGradesTab={(subTab) => {
-                    setGradesSubTab(subTab);
-                    setActiveTab('grades');
-                  }}
+                  onOpenGradesTab={() => setActiveTab('grades')}
                 />
               </div>
 
@@ -719,7 +783,11 @@ export function ParentDashboard({
                     <h3 className="text-base font-semibold text-slate-900">
                       Catatan Wali Kelas
                     </h3>
-                    <span className="text-xs text-slate-500">{student.homeroomTeacher}</span>
+                    <span className="text-xs text-slate-500">
+                      {normalizeLegacyTeacherText(
+                        student.homeroomTeacher || DEFAULT_HOMEROOM_TEACHER,
+                      )}
+                    </span>
                   </div>
                   <p className="mt-3 text-sm text-slate-700 leading-relaxed">
                     {student.homeroomNote}
@@ -765,7 +833,9 @@ export function ParentDashboard({
                               {formatDateTimeId(n.createdAt)}
                             </span>
                           </div>
-                          <p className="mt-1 text-slate-600">{n.message}</p>
+                          <p className="mt-1 text-slate-600">
+                            {normalizeLegacyTeacherText(n.message, student.homeroomTeacher)}
+                          </p>
                         </div>
                       ))
                     )}
@@ -776,157 +846,32 @@ export function ParentDashboard({
           </div>
         )}
 
-        {/* VIEW 2: LEARNING SCORES (MAX 10 LATEST) & PUBLISHED REPORT CARD */}
+        {/* VIEW 2: HASIL NILAI ASAS SEMESTER GANJIL (10 MATA PELAJARAN) */}
         {activeTab === 'grades' && (
           <div className="space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg self-start">
-                <button
-                  type="button"
-                  onClick={() => setGradesSubTab('learning')}
-                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    gradesSubTab === 'learning'
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  10 Nilai Pembelajaran Terbaru
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGradesSubTab('rapor')}
-                  className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    gradesSubTab === 'rapor'
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Rapor Nilai Semester ({raporPublished ? 'Terbit' : 'Belum Terbit'})
-                </button>
-              </div>
-              <span className="text-xs text-slate-500">
-                {gradesSubTab === 'learning'
-                  ? 'Menampilkan maksimal 10 nilai terbaru yang diinput saat pembelajaran berlangsung.'
-                  : raporPublished && raporPublishedAt
-                  ? `Dipublikasikan oleh wali kelas pada ${formatDateTimeId(raporPublishedAt)}`
-                  : 'Rapor nilai resmi tampil setelah dipublikasikan oleh wali kelas.'}
-              </span>
-            </div>
-
-            {gradesSubTab === 'learning' ? (
-              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="p-6 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-lg font-semibold text-slate-900">
-                      10 Nilai Masuk Saat Pembelajaran
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-500">
-                      Daftar 10 nilai terbaru (Tugas, Ulangan Harian, Kuis, Praktik, Proyek) yang diinput guru selama proses belajar (Hanya Baca).
-                    </p>
-                  </div>
-                  <span className="text-xs font-mono tabular-nums text-slate-600 shrink-0">
-                    Menampilkan {learningScores.length} dari maks. 10 nilai terbaru
-                  </span>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                        <th className="py-3 px-4 w-12 font-mono">No</th>
-                        <th className="py-3 px-3 font-mono whitespace-nowrap">Tanggal</th>
-                        <th className="py-3 px-4">Mata Pelajaran & Materi</th>
-                        <th className="py-3 px-3">Jenis</th>
-                        <th className="py-3 px-3 text-right font-mono">KKM</th>
-                        <th className="py-3 px-3 text-right font-mono">Nilai</th>
-                        <th className="py-3 px-4">Capaian</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {learningScores.length === 0 ? (
-                        <tr>
-                          <td colSpan={7} className="py-12 text-center text-xs text-slate-500">
-                            Belum ada nilai pembelajaran yang diinput oleh guru.
-                          </td>
-                        </tr>
-                      ) : (
-                        learningScores.slice(0, 10).map((item, idx) => {
-                          const passed = item.score >= item.kkm;
-                          return (
-                            <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
-                              <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 align-top">
-                                {idx + 1}
-                              </td>
-                              <td className="py-3.5 px-3 font-mono tabular-nums text-xs text-slate-600 whitespace-nowrap align-top">
-                                {formatDateId(item.date)}
-                              </td>
-                              <td className="py-3.5 px-4 align-top">
-                                <div className="font-medium text-slate-900">{item.subject}</div>
-                                <div className="text-xs text-slate-700 mt-0.5">{item.title}</div>
-                                <div className="text-xs text-slate-500 mt-0.5">
-                                  {item.teacherName} · {item.note}
-                                </div>
-                              </td>
-                              <td className="py-3.5 px-3 text-xs text-slate-700 whitespace-nowrap align-top">
-                                {item.assessmentType}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-500 align-top">
-                                {item.kkm}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 align-top">
-                                {item.score}
-                              </td>
-                              <td className="py-3.5 px-4 align-top">
-                                {passed ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 whitespace-nowrap">
-                                    <Check className="w-3.5 h-3.5" />
-                                    <span>Tuntas</span>
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 whitespace-nowrap">
-                                    <AlertCircle className="w-3.5 h-3.5" />
-                                    <span>Perlu Latihan</span>
-                                  </span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            ) : !raporPublished ? (
+            {!raporPublished ? (
               <section className="bg-white border border-slate-200 rounded-xl p-8 sm:p-10 text-center max-w-2xl mx-auto">
                 <div className="mx-auto w-11 h-11 rounded-xl bg-slate-100 flex items-center justify-center text-slate-600">
                   <Clock className="w-5 h-5" />
                 </div>
                 <h2 className="mt-4 font-display text-lg font-semibold text-slate-900">
-                  Rapor Nilai Semester Belum Dipublikasikan
+                  Hasil Nilai ASAS Semester Ganjil Belum Dipublikasikan
                 </h2>
                 <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-                  Wali kelas ({student.homeroomTeacher}) sedang menyelesaikan rekap nilai rapor Semester {student.semester}. Rapor nilai lengkap dan fitur unduh PDF akan tampil otomatis setelah guru memublikasikannya kepada orang tua.
+                  Wali kelas ({student.homeroomTeacher}) sedang menyelesaikan rekap nilai hasil ASAS Semester {student.semester} untuk 10 mata pelajaran (PAI, Pancasila, Bahasa Indonesia, Matematika, IPAS, Seni, PJOK, Bahasa Inggris, Bahasa Jawa, dan BTQ). Daftar nilai dan unduh PDF akan tampil otomatis setelah guru memublikasikannya.
                 </p>
-                <div className="mt-6">
-                  <button
-                    type="button"
-                    onClick={() => setGradesSubTab('learning')}
-                    className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
-                  >
-                    Lihat 10 Nilai Pembelajaran Terbaru
-                  </button>
-                </div>
               </section>
             ) : (
               <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                 <div className="p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
                   <div>
                     <h2 className="font-display text-lg font-semibold text-slate-900">
-                      Rapor Nilai Mata Pelajaran
+                      Daftar Nilai Hasil ASAS — Semester Ganjil
                     </h2>
                     <p className="mt-1 text-xs text-slate-500">
-                      Rekap nilai resmi yang telah dipublikasikan oleh wali kelas (Hanya Baca)
+                      {raporPublishedAt
+                        ? `Dipublikasikan oleh ${student.homeroomTeacher} pada ${formatDateTimeId(raporPublishedAt)} (Hanya Baca)`
+                        : `Rekap resmi 10 mata pelajaran ASAS Semester Ganjil dari ${student.homeroomTeacher}`}
                     </p>
                   </div>
 
@@ -980,59 +925,60 @@ export function ParentDashboard({
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                        <th className="py-3 px-4 w-12 font-mono">No</th>
                         <th className="py-3 px-4">Mata Pelajaran</th>
                         <th className="py-3 px-3 text-right font-mono">KKM</th>
-                        <th className="py-3 px-3 text-right font-mono">Tugas</th>
-                        <th className="py-3 px-3 text-right font-mono">UH</th>
-                        <th className="py-3 px-3 text-right font-mono">UTS</th>
-                        <th className="py-3 px-3 text-right font-mono">UAS</th>
-                        <th className="py-3 px-3 text-right font-mono">Nilai Akhir</th>
+                        <th className="py-3 px-3 text-right font-mono">Nilai ASAS</th>
                         <th className="py-3 px-3 text-center">Predikat</th>
                         <th className="py-3 px-4">Status Capaian</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-sm">
-                      {filteredGrades.length === 0 ? (
+                      {filteredAsasSlots.length === 0 ? (
                         <tr>
-                          <td colSpan={9} className="py-12 text-center text-xs text-slate-500">
+                          <td colSpan={6} className="py-12 text-center text-xs text-slate-500">
                             Tidak ada mata pelajaran yang sesuai dengan filter.
                           </td>
                         </tr>
                       ) : (
-                        filteredGrades.map((g) => {
-                          const passed = g.finalScore >= g.kkm;
+                        filteredAsasSlots.map(({ def, grade }, index) => {
+                          const kkm = grade?.kkm ?? def.defaultKkm;
+                          const score = grade?.finalScore ?? null;
+                          const passed = score !== null && score >= kkm;
+
                           return (
-                            <tr key={g.id} className="hover:bg-slate-50/70 transition-colors">
+                            <tr key={def.code} className="hover:bg-slate-50/70 transition-colors">
+                              <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 align-top">
+                                {index + 1}
+                              </td>
                               <td className="py-3.5 px-4 align-top">
-                                <div className="font-medium text-slate-900">{g.subject}</div>
-                                <div className="text-xs text-slate-500 mt-0.5">{g.teacherName}</div>
-                                <div className="text-xs text-slate-600 mt-1 max-w-md leading-relaxed">
-                                  {g.description}
+                                <div className="font-medium text-slate-900">{def.code}</div>
+                                <div className="text-xs text-slate-500 mt-0.5">
+                                  {def.fullName}
+                                  {grade?.teacherName ? ` · ${grade.teacherName}` : ''}
                                 </div>
+                                {grade?.description && (
+                                  <div className="text-xs text-slate-600 mt-1 max-w-lg leading-relaxed">
+                                    {grade.description}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-500 align-top">
-                                {g.kkm}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 align-top">
-                                {g.tugas}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 align-top">
-                                {g.uh}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 align-top">
-                                {g.uts}
-                              </td>
-                              <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-700 align-top">
-                                {g.uas}
+                                {kkm}
                               </td>
                               <td className="py-3.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 align-top">
-                                {g.finalScore}
+                                {score !== null ? score : '-'}
                               </td>
                               <td className="py-3.5 px-3 text-center font-mono font-semibold text-slate-900 align-top">
-                                {g.predicate}
+                                {grade ? grade.predicate : '-'}
                               </td>
                               <td className="py-3.5 px-4 align-top">
-                                {passed ? (
+                                {score === null ? (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 whitespace-nowrap">
+                                    <Clock className="w-3.5 h-3.5" />
+                                    <span>Belum Diinput</span>
+                                  </span>
+                                ) : passed ? (
                                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 whitespace-nowrap">
                                     <Check className="w-3.5 h-3.5" />
                                     <span>Tuntas</span>
@@ -1049,6 +995,24 @@ export function ParentDashboard({
                         })
                       )}
                     </tbody>
+                    {filledAsasGrades.length > 0 && (
+                      <tfoot>
+                        <tr className="border-t border-slate-200 bg-slate-50 text-xs font-semibold text-slate-900">
+                          <td className="py-3 px-4" />
+                          <td className="py-3 px-4">Rata-Rata Hasil ASAS Semester Ganjil</td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                            70 / 75
+                          </td>
+                          <td className="py-3 px-3 text-right font-mono tabular-nums text-blue-700 text-sm">
+                            {averageScore.toFixed(1)}
+                          </td>
+                          <td className="py-3 px-3 text-center font-mono">-</td>
+                          <td className="py-3 px-4 text-slate-600">
+                            {passedSubjectsCount} / {ASAS_SUBJECTS.length} mapel tuntas
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
                   </table>
                 </div>
               </section>
@@ -1056,12 +1020,11 @@ export function ParentDashboard({
           </div>
         )}
 
-        {/* VIEW 3: LEARNING PROGRESS */}
+        {/* VIEW 3: GRAFIK ASAS */}
         {activeTab === 'progress' && (
           <div className="space-y-6">
             <LearningProgressChart
               grades={grades}
-              learningScores={learningScores}
               raporPublished={raporPublished}
               progressHistory={progressHistory}
             />

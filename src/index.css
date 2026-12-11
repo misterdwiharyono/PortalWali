@@ -21,3 +21,74 @@
     font-variant-numeric: tabular-nums;
   }
 }
+
+@keyframes raporku-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-raporku-marquee {
+  display: flex;
+  width: max-content;
+  animation: raporku-marquee 28s linear infinite;
+  will-change: transform;
+}
+
+.raporku-dur-12 {
+  animation-duration: 12s;
+}
+
+.raporku-dur-16 {
+  animation-duration: 16s;
+}
+
+.raporku-dur-22 {
+  animation-duration: 22s;
+}
+
+.raporku-dur-28 {
+  animation-duration: 28s;
+}
+
+.raporku-dur-36 {
+  animation-duration: 36s;
+}
+
+.raporku-dur-46 {
+  animation-duration: 46s;
+}
+
+.raporku-dur-60 {
+  animation-duration: 60s;
+}
+
+.raporku-dur-76 {
+  animation-duration: 76s;
+}
+
+.raporku-dur-92 {
+  animation-duration: 92s;
+}
+
+.raporku-marquee-hover-pause:hover .animate-raporku-marquee,
+.raporku-marquee-hover-pause:focus-within .animate-raporku-marquee,
+.raporku-marquee-paused .animate-raporku-marquee {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-raporku-marquee {
+    animation: none;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .raporku-marquee-clone {
+    display: none;
+  }
+}
+

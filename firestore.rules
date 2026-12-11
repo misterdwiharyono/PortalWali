@@ -22,6 +22,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidAccessCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 32 && code.matches('^[A-Z0-9_\\-]+$');
+    }
+
     function isValidClaimKey(claimKey) {
       return claimKey is string && claimKey.size() == 64 && claimKey.matches('^[a-f0-9]{64}$');
     }
@@ -46,21 +50,31 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isOwner(uid) {
+    function isVerifiedOwner(uid) {
       return isEmailVerified() && request.auth.uid == uid;
+    }
+
+    function isSessionOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
     }
 
     function isTeacher() {
       return isEmailVerified() && (
-        request.auth.token.email == 'misterdwiharyono@gmail.com' ||
+        ('email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'misterdwiharyono@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
     function isParentOf(nis) {
-      return isEmailVerified() &&
+      return isSignedIn() &&
         exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis == nis;
+        get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis == nis &&
+        exists(/databases/$(database)/documents/students/$(nis)) &&
+        ('activeClaimKey' in get(/databases/$(database)/documents/students/$(nis)).data) &&
+        get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.claimKey ==
+          get(/databases/$(database)/documents/students/$(nis)).data.activeClaimKey;
     }
 
     function studentExists(nis) {
@@ -76,15 +90,26 @@ service cloud.firestore {
         get(/databases/$(database)/documents/students/$(nis)).data.raporPublished == true;
     }
 
-    // --- Validation Blueprints (No existing() or diff() inside helpers) ---
+    // --- Validation Blueprints ---
 
     function isValidSchoolSettings(data) {
       return data.keys().hasAll(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
-        data.keys().hasOnly(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'schoolName', 'academicYear', 'heroImageUrl', 'homeroomTeacher',
+          'latestInfo', 'latestInfoLabel', 'latestInfoActive', 'latestInfoSpeed',
+          'latestInfoPauseOnHover', 'latestInfoUpdatedAt', 'updatedAt'
+        ]) &&
         data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 120 &&
         data.academicYear is string && data.academicYear.size() >= 4 && data.academicYear.size() <= 32 &&
         data.heroImageUrl is string && data.heroImageUrl.size() >= 1 && data.heroImageUrl.size() <= 500 &&
         !data.heroImageUrl.matches('^data:.*') &&
+        (!('homeroomTeacher' in data) || (data.homeroomTeacher is string && data.homeroomTeacher.size() >= 1 && data.homeroomTeacher.size() <= 120)) &&
+        (!('latestInfo' in data) || (data.latestInfo is string && data.latestInfo.size() <= 600)) &&
+        (!('latestInfoLabel' in data) || (data.latestInfoLabel is string && data.latestInfoLabel.size() >= 1 && data.latestInfoLabel.size() <= 40)) &&
+        (!('latestInfoActive' in data) || (data.latestInfoActive is bool)) &&
+        (!('latestInfoSpeed' in data) || (data.latestInfoSpeed in ['lambat', 'sedang', 'cepat'])) &&
+        (!('latestInfoPauseOnHover' in data) || (data.latestInfoPauseOnHover is bool)) &&
+        (!('latestInfoUpdatedAt' in data) || (data.latestInfoUpdatedAt is timestamp)) &&
         data.updatedAt is timestamp;
     }
 
@@ -129,12 +154,14 @@ service cloud.firestore {
       return data.keys().hasAll([
           'nis', 'name', 'birthDate', 'className', 'semester',
           'academicYear', 'schoolName', 'homeroomTeacher', 'homeroomNote',
-          'parentName', 'raporPublished', 'raporPublishedAt', 'createdAt', 'updatedAt'
+          'parentName', 'raporPublished', 'raporPublishedAt',
+          'accessCode', 'activeClaimKey', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
           'nis', 'name', 'birthDate', 'className', 'semester',
           'academicYear', 'schoolName', 'homeroomTeacher', 'homeroomNote',
-          'parentName', 'raporPublished', 'raporPublishedAt', 'createdAt', 'updatedAt'
+          'parentName', 'raporPublished', 'raporPublishedAt',
+          'accessCode', 'activeClaimKey', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.nis) && data.nis == nis && data.nis.size() >= 3 && data.nis.size() <= 32 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
@@ -149,6 +176,8 @@ service cloud.firestore {
         data.raporPublished is bool &&
         ((data.raporPublished == false && data.raporPublishedAt == null) ||
          (data.raporPublished == true && data.raporPublishedAt is timestamp)) &&
+        isValidAccessCode(data.accessCode) &&
+        isValidClaimKey(data.activeClaimKey) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -269,7 +298,7 @@ service cloud.firestore {
         data.read is bool;
     }
 
-    // --- Collection Rules (Order: Auth -> Static Validation -> Relational Checks) ---
+    // --- Collection Rules ---
 
     // Public school branding (non-PII)
     match /settings/school {
@@ -278,11 +307,19 @@ service cloud.firestore {
       allow create: if isEmailVerified() &&
         isValidSchoolSettings(incoming()) &&
         incoming().updatedAt == request.time &&
+        (!('latestInfoUpdatedAt' in incoming()) || incoming().latestInfoUpdatedAt == request.time) &&
         isTeacher();
       allow update: if isEmailVerified() &&
         isValidSchoolSettings(incoming()) &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYear', 'heroImageUrl', 'updatedAt']) &&
+        (!('latestInfoUpdatedAt' in incoming()) ||
+          incoming().latestInfoUpdatedAt == request.time ||
+          (('latestInfoUpdatedAt' in existing()) && incoming().latestInfoUpdatedAt == existing().latestInfoUpdatedAt)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'schoolName', 'academicYear', 'heroImageUrl', 'homeroomTeacher',
+          'latestInfo', 'latestInfoLabel', 'latestInfoActive', 'latestInfoSpeed',
+          'latestInfoPauseOnHover', 'latestInfoUpdatedAt', 'updatedAt'
+        ]) &&
         isTeacher();
       allow delete: if false;
     }
@@ -299,9 +336,9 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Teacher / Admin Registry
+    // Teacher / Admin Registry (strictly verified email)
     match /admins/{uid} {
-      allow get: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+      allow get: if isEmailVerified() && isValidId(uid) && (isVerifiedOwner(uid) || isTeacher());
       allow list: if isTeacher();
       allow create: if isEmailVerified() &&
         isValidId(uid) &&
@@ -312,9 +349,9 @@ service cloud.firestore {
       allow delete: if isEmailVerified() && isValidId(uid) && isTeacher();
     }
 
-    // Unenumerable SHA-256(nis|birthDate) lookup index for parent verification
+    // Unenumerable SHA-256(nis|birthDate|accessCode) lookup index for parent verification
     match /studentClaimIndex/{claimKey} {
-      allow get: if isEmailVerified() && isValidClaimKey(claimKey);
+      allow get: if isSignedIn() && isValidClaimKey(claimKey);
       allow list: if false;
       allow create: if isEmailVerified() &&
         isValidClaimKey(claimKey) &&
@@ -325,17 +362,17 @@ service cloud.firestore {
       allow delete: if isEmailVerified() && isValidClaimKey(claimKey) && isTeacher();
     }
 
-    // Verified parent-to-child links (parent may only bind to a valid claimKey)
+    // Verified parent-to-child links (parent binds via anonymous/signed-in UID + valid claimKey)
     match /parentLinks/{uid} {
-      allow get: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+      allow get: if isSignedIn() && isValidId(uid) && (isSessionOwner(uid) || isTeacher());
       allow list: if isTeacher();
-      allow create: if isOwner(uid) &&
+      allow create: if isSessionOwner(uid) &&
         isValidId(uid) &&
         isValidParentLink(incoming(), uid) &&
         incoming().linkedAt == request.time &&
         exists(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)) &&
         get(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)).data.nis == incoming().nis;
-      allow update: if isOwner(uid) &&
+      allow update: if isSessionOwner(uid) &&
         isValidId(uid) &&
         isValidParentLink(incoming(), uid) &&
         incoming().uid == existing().uid &&
@@ -343,12 +380,12 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['nis', 'claimKey', 'linkedAt']) &&
         exists(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)) &&
         get(/databases/$(database)/documents/studentClaimIndex/$(incoming().claimKey)).data.nis == incoming().nis;
-      allow delete: if isEmailVerified() && isValidId(uid) && (isOwner(uid) || isTeacher());
+      allow delete: if isSignedIn() && isValidId(uid) && (isSessionOwner(uid) || isTeacher());
     }
 
     // Master Student Records (PII protected)
     match /students/{nis} {
-      allow get: if isEmailVerified() && isValidId(nis) && (isTeacher() || isParentOf(nis));
+      allow get: if isSignedIn() && isValidId(nis) && (isTeacher() || isParentOf(nis));
       allow list: if isTeacher();
       allow create: if isEmailVerified() &&
         isValidId(nis) &&
@@ -366,10 +403,14 @@ service cloud.firestore {
           (incoming().diff(existing()).affectedKeys().hasOnly(['raporPublished', 'raporPublishedAt', 'updatedAt']) &&
             ((incoming().raporPublished == true && incoming().raporPublishedAt == request.time) ||
              (incoming().raporPublished == false && incoming().raporPublishedAt == null))) ||
-          (incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYear', 'updatedAt'])) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['accessCode', 'activeClaimKey', 'updatedAt']) &&
+            incoming().raporPublished == existing().raporPublished &&
+            incoming().raporPublishedAt == existing().raporPublishedAt) ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['schoolName', 'academicYear', 'homeroomTeacher', 'updatedAt'])) ||
           (incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'birthDate', 'className', 'semester', 'academicYear',
-            'schoolName', 'homeroomTeacher', 'homeroomNote', 'parentName', 'updatedAt'
+            'schoolName', 'homeroomTeacher', 'homeroomNote', 'parentName',
+            'accessCode', 'activeClaimKey', 'updatedAt'
           ]) && incoming().raporPublished == existing().raporPublished && incoming().raporPublishedAt == existing().raporPublishedAt)
         ) &&
         isTeacher();
@@ -377,11 +418,10 @@ service cloud.firestore {
 
       // Classroom Learning Scores (Parent view queries latest 10)
       match /learningScores/{scoreId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(scoreId) &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(scoreId) &&
+          (isTeacher() || isParentOf(nis));
+        allow list: if isSignedIn() && isValidId(nis) &&
+          (isTeacher() || isParentOf(nis));
         allow create: if isEmailVerified() &&
           isValidId(nis) && isValidId(scoreId) &&
           isValidLearningScore(incoming(), nis, scoreId) &&
@@ -392,12 +432,11 @@ service cloud.firestore {
         allow delete: if isEmailVerified() && isValidId(nis) && isValidId(scoreId) && isTeacher();
       }
 
-      // Official Semester Rapor Grades (STRICTLY gated by raporPublished == true for parents)
+      // Official Semester ASAS / Rapor Grades (STRICTLY gated by raporPublished == true for parents)
       match /grades/{gradeId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(gradeId) &&
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(gradeId) &&
           (isTeacher() || (isParentOf(nis) && isRaporPublished(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
+        allow list: if isSignedIn() && isValidId(nis) &&
           (isTeacher() || (isParentOf(nis) && isRaporPublished(nis)));
         allow create: if isEmailVerified() &&
           isValidId(nis) && isValidId(gradeId) &&
@@ -421,11 +460,10 @@ service cloud.firestore {
 
       // Student Learning Progress Trend Points
       match /progress/{pointId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(pointId) &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(pointId) &&
+          (isTeacher() || isParentOf(nis));
+        allow list: if isSignedIn() && isValidId(nis) &&
+          (isTeacher() || isParentOf(nis));
         allow create: if isEmailVerified() &&
           isValidId(nis) && isValidId(pointId) &&
           isValidProgressPoint(incoming(), nis, pointId) &&
@@ -445,11 +483,10 @@ service cloud.firestore {
 
       // Daily Attendance Records (keyed by YYYY-MM-DD)
       match /attendance/{attId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(attId) &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(attId) &&
+          (isTeacher() || isParentOf(nis));
+        allow list: if isSignedIn() && isValidId(nis) &&
+          (isTeacher() || isParentOf(nis));
         allow create: if isEmailVerified() &&
           isValidId(nis) && isValidId(attId) &&
           isValidAttendance(incoming(), nis, attId) &&
@@ -470,17 +507,16 @@ service cloud.firestore {
 
       // Parent-Teacher Messages
       match /messages/{msgId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(msgId) &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow create: if isEmailVerified() &&
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(msgId) &&
+          (isTeacher() || isParentOf(nis));
+        allow list: if isSignedIn() && isValidId(nis) &&
+          (isTeacher() || isParentOf(nis));
+        allow create: if isSignedIn() &&
           isValidId(nis) && isValidId(msgId) &&
           isValidMessage(incoming(), nis, msgId) &&
           incoming().createdAt == request.time && (
             (incoming().senderRole == 'teacher' && isTeacher() && studentExistsAfter(nis)) ||
-            (incoming().senderRole == 'parent' && studentExists(nis) && isParentOf(nis))
+            (incoming().senderRole == 'parent' && isParentOf(nis))
           );
         allow update: if false;
         allow delete: if isEmailVerified() && isValidId(nis) && isValidId(msgId) && isTeacher();
@@ -488,11 +524,10 @@ service cloud.firestore {
 
       // Parent Activity Notifications
       match /notifications/{notifId} {
-        allow get: if isEmailVerified() && isValidId(nis) && isValidId(notifId) &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
-        allow list: if isEmailVerified() && isValidId(nis) &&
-          resource.data.nis == nis &&
-          (isTeacher() || (studentExists(nis) && isParentOf(nis)));
+        allow get: if isSignedIn() && isValidId(nis) && isValidId(notifId) &&
+          (isTeacher() || isParentOf(nis));
+        allow list: if isSignedIn() && isValidId(nis) &&
+          (isTeacher() || isParentOf(nis));
         allow create: if isEmailVerified() &&
           isValidId(nis) && isValidId(notifId) &&
           isValidNotification(incoming(), nis, notifId) &&
@@ -500,7 +535,7 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           isTeacher() &&
           studentExistsAfter(nis);
-        allow update: if isEmailVerified() &&
+        allow update: if isSignedIn() &&
           isValidId(nis) && isValidId(notifId) &&
           isValidNotification(incoming(), nis, notifId) &&
           incoming().id == existing().id &&
@@ -508,22 +543,24 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly(['read']) && (
             isTeacher() ||
-            (existing().read == false && incoming().read == true && studentExists(nis) && isParentOf(nis))
+            (existing().read == false && incoming().read == true && isParentOf(nis))
           );
         allow delete: if isEmailVerified() && isValidId(nis) && isValidId(notifId) && isTeacher();
       }
     }
 
-    // Class Schedules (Parent queries strictly scoped to their linked child's className)
+    // Class Schedules (Parent queries strictly scoped to their linked child's className & activeClaimKey)
     match /schedules/{scheduleId} {
-      allow get: if isEmailVerified() && isValidId(scheduleId) && (
+      allow get: if isSignedIn() && isValidId(scheduleId) && (
         isTeacher() ||
         (exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
+         isParentOf(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis) &&
          resource.data.className == get(/databases/$(database)/documents/students/$(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis)).data.className)
       );
-      allow list: if isEmailVerified() && (
+      allow list: if isSignedIn() && (
         isTeacher() ||
         (exists(/databases/$(database)/documents/parentLinks/$(request.auth.uid)) &&
+         isParentOf(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis) &&
          resource.data.className == get(/databases/$(database)/documents/students/$(get(/databases/$(database)/documents/parentLinks/$(request.auth.uid)).data.nis)).data.className)
       );
       allow create: if isEmailVerified() &&

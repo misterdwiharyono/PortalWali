@@ -23,6 +23,42 @@
           "maxLength": 500,
           "description": "Relative or HTTPS URL of the login page hero image (never base64)."
         },
+        "homeroomTeacher": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Default homeroom teacher display name (e.g., Dwi Haryono, S.Pd)."
+        },
+        "latestInfo": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Latest urgent running text announcement authored by homeroom teacher or admin."
+        },
+        "latestInfoLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Short high-urgency highlight label prefix for the running text ticker (e.g., INFO PENTING)."
+        },
+        "latestInfoActive": {
+          "type": "boolean",
+          "description": "Whether the latest info running text ticker is visible to parents."
+        },
+        "latestInfoSpeed": {
+          "type": "string",
+          "enum": ["lambat", "sedang", "cepat"],
+          "description": "Default scrolling speed of the running text ticker."
+        },
+        "latestInfoPauseOnHover": {
+          "type": "boolean",
+          "description": "Whether hovering or focusing pauses the running text ticker."
+        },
+        "latestInfoUpdatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when latestInfo was last updated."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -80,7 +116,7 @@
     },
     "StudentClaimEntry": {
       "title": "StudentClaimEntry",
-      "description": "Unenumerable SHA-256(nis|birthDate) lookup document mapping a valid credential pair to a student NIS.",
+      "description": "Unenumerable SHA-256(nis|birthDate|accessCode) lookup document mapping a valid credential triple to a student NIS.",
       "type": "object",
       "properties": {
         "nis": {
@@ -191,6 +227,20 @@
           "format": "date-time",
           "description": "Server timestamp when rapor was published, or null when unpublished."
         },
+        "accessCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$",
+          "description": "Teacher-created unique parent login code for this student."
+        },
+        "activeClaimKey": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Active SHA-256(nis|birthDate|accessCode) hash used to verify parent access."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -213,6 +263,8 @@
         "parentName",
         "raporPublished",
         "raporPublishedAt",
+        "accessCode",
+        "activeClaimKey",
         "createdAt",
         "updatedAt"
       ]
@@ -618,7 +670,7 @@
     },
     "/studentClaimIndex/{claimKey}": {
       "schema": { "$ref": "#/entities/StudentClaimEntry" },
-      "description": "SHA-256(nis|birthDate) lookup index for parent child verification."
+      "description": "SHA-256(nis|birthDate|accessCode) lookup index for parent child verification."
     },
     "/parentLinks/{uid}": {
       "schema": { "$ref": "#/entities/ParentLink" },

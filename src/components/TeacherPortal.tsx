@@ -1,60 +1,106 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
 import {
+  EmailAuthProvider,
+  linkWithCredential,
+  reauthenticateWithPopup,
+  updatePassword,
+  type User,
+} from 'firebase/auth';
+import {
+  Check,
   CheckCircle2,
+  Copy,
   Database,
+  Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   ImagePlus,
+  KeyRound,
+  LockKeyhole,
   LogOut,
+  Megaphone,
   Plus,
+  RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   Trash2,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
+import { auth, googleProvider } from '../firebase';
 import {
   DEFAULT_HERO_IMAGE_URL,
+  DEFAULT_HOMEROOM_TEACHER,
+  DEFAULT_LATEST_INFO_LABEL,
+  DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+  DEFAULT_LATEST_INFO_SPEED,
   DEFAULT_SCHOOL_SETTINGS,
   MAX_STUDENTS_PER_CLASS,
   addScheduleSlot,
   bulkToggleRaporPublish,
+  checkIsTeacherUser,
   createStudentRecord,
-  deleteLearningScore,
+  createStudentsBulk,
   deleteScheduleSlot,
   deleteStudentRecord,
   deleteSubjectGrade,
+  ensureStudentsHaveAccessCodes,
+  fetchAllClassGrades,
   fetchClassAttendanceForDate,
-  fetchClassGradesForSubject,
+  generateUniqueAccessCode,
+  normalizeAccessCode,
+  saveBulkAsasMatrixScores,
+  saveBulkAsasSubjectScores,
   saveBulkAttendance,
-  saveBulkLearningScores,
-  saveBulkSubjectGrades,
   saveHomeroomNote,
   saveSingleAttendance,
-  saveSingleLearningScore,
-  saveSingleSubjectGrade,
+  saveStudentAllAsasScores,
   seedInitialSchoolData,
   sendTeacherReply,
   subscribeAllSchedules,
   subscribeAllStudents,
   subscribeAttendance,
   subscribeGrades,
-  subscribeLearningScores,
   subscribeMessages,
   subscribeSchoolSettings,
   toggleStudentRaporPublish,
+  updateLatestSchoolInfo,
   updateSchoolSettings,
+  updateStudentAccessCode,
 } from '../services/firestoreSchool';
+import { LatestInfoTicker } from './LatestInfoTicker';
+import {
+  ASAS_SUBJECTS,
+  computeAsasPredicate,
+  createDefaultKkmBySubject,
+  getDefaultKkmForSubject,
+  mapGradesToAsasSlots,
+  normalizeAsasSubject,
+  type AsasSubjectCode,
+} from '../constants/asasSubjects';
+import {
+  downloadAsasClassMatrixTemplate,
+  downloadAsasSubjectTemplate,
+  downloadStudentAccessCodesFile,
+  downloadStudentAsasTemplate,
+  parseAsasUploadFile,
+} from '../utils/asasSpreadsheet';
+import {
+  downloadStudentImportTemplate,
+  parseStudentImportFile,
+  type ParsedStudentTemplateRow,
+} from '../utils/studentSpreadsheet';
 import type {
   AttendanceRecord,
   AttendanceStatus,
   DayOfWeek,
-  LearningScoreEntry,
-  LearningScoreType,
   MessageCategory,
   ParentTeacherMessage,
+  RunningTextSpeed,
   ScheduleItem,
   SchoolSettings,
   StudentRecord,
@@ -67,7 +113,6 @@ interface TeacherOverviewPayload {
   schoolSettings: SchoolSettings;
   maxStudentsPerClass: number;
   students: StudentRecord[];
-  learningScores: LearningScoreEntry[];
   grades: SubjectGrade[];
   attendance: AttendanceRecord[];
   schedule: ScheduleItem[];
@@ -77,28 +122,24 @@ interface TeacherOverviewPayload {
 interface TeacherPortalProps {
   user: User;
   onLogout: () => Promise<void>;
+  onSessionInvalidated?: () => void;
 }
 
 const DAYS: DayOfWeek[] = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
 
-type GradeEntryMode = 'learning-bulk' | 'learning-single' | 'rapor-publish';
-type RaporEditorMode = 'bulk' | 'single';
+type GradeEntryMode = 'asas-bulk' | 'asas-student' | 'asas-publish';
 type AttendanceEntryMode = 'bulk' | 'single';
 
-interface BulkLearningRow {
+interface BulkAsasRow {
   nis: string;
   selected: boolean;
   score: number;
-  note: string;
+  description: string;
 }
 
-interface BulkGradeRow {
-  nis: string;
-  selected: boolean;
-  tugas: number;
-  uh: number;
-  uts: number;
-  uas: number;
+interface StudentAsasRow {
+  score: string;
+  kkm: number;
   description: string;
 }
 
@@ -108,34 +149,17 @@ interface BulkAttendanceRow {
   note: string;
 }
 
-const LEARNING_SCORE_TYPES: LearningScoreType[] = [
-  'Tugas',
-  'Ulangan Harian',
-  'Kuis',
-  'Praktik',
-  'Proyek',
-];
-
-const SD_GRADE_6_SUBJECTS = [
-  'Matematika',
-  'Bahasa Indonesia',
-  'Ilmu Pengetahuan Alam dan Sosial (IPAS)',
-  'Pendidikan Pancasila',
-  'Pendidikan Agama dan Budi Pekerti',
-  'Bahasa Inggris',
-  'Seni Budaya dan Prakarya (SBdP)',
-  'PJOK',
-  'Bahasa Jawa',
-];
-
 const ATTENDANCE_STATUS_OPTIONS: AttendanceStatus[] = ['Hadir', 'Izin', 'Sakit', 'Alpha'];
 
-export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
+export function TeacherPortal({
+  user,
+  onLogout,
+  onSessionInvalidated,
+}: TeacherPortalProps) {
   const [data, setData] = useState<TeacherOverviewPayload>({
     schoolSettings: DEFAULT_SCHOOL_SETTINGS,
     maxStudentsPerClass: MAX_STUDENTS_PER_CLASS,
     students: [],
-    learningScores: [],
     grades: [],
     attendance: [],
     schedule: [],
@@ -147,10 +171,15 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
   const [selectedNis, setSelectedNis] = useState<string>('');
   const [feedbackBanner, setFeedbackBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [subscriptionNonce, setSubscriptionNonce] = useState(0);
   const seenParentMsgIdsRef = useRef<Set<string>>(new Set());
   const initialMsgLoadedRef = useRef(false);
+  const handlingDeniedRef = useRef(false);
+  const retriedAfterRefreshRef = useRef(false);
+  const onSessionInvalidatedRef = useRef(onSessionInvalidated);
+  onSessionInvalidatedRef.current = onSessionInvalidated;
 
-  // Add Student Modal
+  // Add Student Modal & Access Code Manager
   const [showAddStudent, setShowAddStudent] = useState(false);
   const [confirmDeleteNis, setConfirmDeleteNis] = useState<string | null>(null);
   const [newStudent, setNewStudent] = useState({
@@ -159,80 +188,88 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     birthDate: '',
     className: '6',
     parentName: '',
+    homeroomTeacher: DEFAULT_HOMEROOM_TEACHER,
+    accessCode: '',
   });
+  const [showAccessCodesModal, setShowAccessCodesModal] = useState(false);
+  const [accessCodeSearch, setAccessCodeSearch] = useState('');
+  const [draftAccessCodes, setDraftAccessCodes] = useState<Record<string, string>>({});
+  const [busyAccessNis, setBusyAccessNis] = useState<string | null>(null);
+  const [copiedLoginNis, setCopiedLoginNis] = useState<string | null>(null);
+  const backfilledAccessNisRef = useRef<Set<string>>(new Set());
 
-  // Grade & Learning Score Modes
-  const [gradeMode, setGradeMode] = useState<GradeEntryMode>('learning-bulk');
-  const [raporEditorMode, setRaporEditorMode] = useState<RaporEditorMode>('bulk');
+  // Bulk Student Import via Template Modal State
+  const [showStudentImportModal, setShowStudentImportModal] = useState(false);
+  const [studentImportDragOver, setStudentImportDragOver] = useState(false);
+  const [parsingStudentFile, setParsingStudentFile] = useState(false);
+  const [savingBulkStudents, setSavingBulkStudents] = useState(false);
+  const [studentImportFileName, setStudentImportFileName] = useState<string | null>(null);
+  const [studentImportRows, setStudentImportRows] = useState<ParsedStudentTemplateRow[]>([]);
+  const [studentImportError, setStudentImportError] = useState<string | null>(null);
+  const studentImportInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Learning Score Bulk Form
-  const [learningBulkSubject, setLearningBulkSubject] = useState('Matematika');
-  const [learningBulkType, setLearningBulkType] = useState<LearningScoreType>('Tugas');
-  const [learningBulkTitle, setLearningBulkTitle] = useState('');
-  const [learningBulkDate, setLearningBulkDate] = useState(() =>
-    new Date().toISOString().slice(0, 10),
+  // ASAS Grade Entry Modes
+  const [gradeMode, setGradeMode] = useState<GradeEntryMode>('asas-bulk');
+
+  // Bulk ASAS Per Mapel (Kelas) State
+  const [bulkAsasSubject, setBulkAsasSubject] = useState<AsasSubjectCode>('PAI');
+  const [bulkAsasTeacher, setBulkAsasTeacher] = useState(DEFAULT_HOMEROOM_TEACHER);
+  const [kkmBySubject, setKkmBySubject] = useState<Record<AsasSubjectCode, number>>(() =>
+    createDefaultKkmBySubject(),
   );
-  const [learningBulkTeacher, setLearningBulkTeacher] = useState('Ibu Ratna Dewi, S.Pd.');
-  const [learningBulkKkm, setLearningBulkKkm] = useState(75);
-  const [learningBulkDefaultNote, setLearningBulkDefaultNote] = useState('');
-  const [learningQuickScore, setLearningQuickScore] = useState(85);
-  const [learningBulkRows, setLearningBulkRows] = useState<Record<string, BulkLearningRow>>({});
-  const [savingBulkLearning, setSavingBulkLearning] = useState(false);
+  const bulkAsasKkm =
+    kkmBySubject[bulkAsasSubject] ?? getDefaultKkmForSubject(bulkAsasSubject);
+  const [bulkAsasDefaultDesc, setBulkAsasDefaultDesc] = useState(
+    'Capaian ASAS Semester Ganjil sangat baik dan tuntas.',
+  );
+  const [bulkAsasQuickScore, setBulkAsasQuickScore] = useState(85);
+  const [bulkAsasPublish, setBulkAsasPublish] = useState(true);
+  const [bulkAsasRows, setBulkAsasRows] = useState<Record<string, BulkAsasRow>>({});
+  const [savingBulkAsas, setSavingBulkAsas] = useState(false);
 
-  // Learning Score Single Form
-  const [learningSingleForm, setLearningSingleForm] = useState<{
-    subject: string;
-    assessmentType: LearningScoreType;
-    title: string;
-    score: number;
-    kkm: number;
-    teacherName: string;
-    date: string;
-    note: string;
-  }>({
-    subject: 'Matematika',
-    assessmentType: 'Tugas',
-    title: '',
-    score: 85,
-    kkm: 75,
-    teacherName: 'Ibu Ratna Dewi, S.Pd.',
-    date: new Date().toISOString().slice(0, 10),
-    note: '',
+  // Per-Student 10 Mapel ASAS State
+  const [studentAsasTeacher, setStudentAsasTeacher] = useState(DEFAULT_HOMEROOM_TEACHER);
+  const [studentAsasPublish, setStudentAsasPublish] = useState(true);
+  const [studentAsasRows, setStudentAsasRows] = useState<
+    Record<AsasSubjectCode, StudentAsasRow>
+  >(() => {
+    const init = {} as Record<AsasSubjectCode, StudentAsasRow>;
+    for (const def of ASAS_SUBJECTS) {
+      init[def.code] = { score: '', kkm: def.defaultKkm, description: '' };
+    }
+    return init;
   });
-  const [savingSingleLearning, setSavingSingleLearning] = useState(false);
+  const [savingStudentAsas, setSavingStudentAsas] = useState(false);
 
-  // Rapor Publish State
+  // Template Download & Auto-Fill Upload State
+  const bulkUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const studentUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [bulkTemplateDragOver, setBulkTemplateDragOver] = useState(false);
+  const [studentTemplateDragOver, setStudentTemplateDragOver] = useState(false);
+  const [uploadingTemplate, setUploadingTemplate] = useState(false);
+  const [savingMatrixAsas, setSavingMatrixAsas] = useState(false);
+  const [uploadedClassScores, setUploadedClassScores] = useState<{
+    fileName: string;
+    kind: 'per-subject' | 'matrix';
+    detectedSubjects: AsasSubjectCode[];
+    byNis: Record<
+      string,
+      Partial<Record<AsasSubjectCode, { score: number; description?: string }>>
+    >;
+    matchedCount: number;
+    unmatchedNames: string[];
+    invalidValues: string[];
+  } | null>(null);
+  const [studentUploadNotice, setStudentUploadNotice] = useState<{
+    fileName: string;
+    filledCount: number;
+    unmatchedSubjects: string[];
+    invalidValues: string[];
+  } | null>(null);
+
+  // ASAS Publication State
   const [publishingRaporNis, setPublishingRaporNis] = useState<string | null>(null);
   const [publishingBulkRapor, setPublishingBulkRapor] = useState(false);
-
-  // Rapor Grade Single Form
-  const [editingGradeId, setEditingGradeId] = useState<string | null>(null);
-  const [gradeForm, setGradeForm] = useState({
-    subject: '',
-    teacherName: 'Ibu Ratna Dewi, S.Pd.',
-    kkm: 75,
-    tugas: 85,
-    uh: 85,
-    uts: 85,
-    uas: 85,
-    description: '',
-  });
-
-  // Bulk / Group Rapor Grade State
-  const [bulkGradeSubject, setBulkGradeSubject] = useState('Matematika');
-  const [bulkGradeTeacher, setBulkGradeTeacher] = useState('Ibu Ratna Dewi, S.Pd.');
-  const [bulkGradeKkm, setBulkGradeKkm] = useState(75);
-  const [bulkGradeDefaultDesc, setBulkGradeDefaultDesc] = useState(
-    'Menunjukkan penguasaan kompetensi dasar dengan baik pada semester ini.',
-  );
-  const [bulkQuickScores, setBulkQuickScores] = useState({
-    tugas: 85,
-    uh: 85,
-    uts: 85,
-    uas: 85,
-  });
-  const [bulkGradeRows, setBulkGradeRows] = useState<Record<string, BulkGradeRow>>({});
-  const [savingBulkGrades, setSavingBulkGrades] = useState(false);
 
   // Attendance Mode & Single Form
   const [attendanceMode, setAttendanceMode] = useState<AttendanceEntryMode>('bulk');
@@ -267,7 +304,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     startTime: '07:30',
     endTime: '09:00',
     subject: '',
-    teacher: 'Ibu Ratna Dewi, S.Pd.',
+    teacher: DEFAULT_HOMEROOM_TEACHER,
     room: 'Ruang Kelas 6',
   });
 
@@ -275,10 +312,30 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
   const [replyCategory, setReplyCategory] = useState<MessageCategory>('Konsultasi');
   const [replyContent, setReplyContent] = useState('');
 
-  // School Settings Form
+  // School Settings, Latest Info & Teacher Password Form
   const [schoolNameDraft, setSchoolNameDraft] = useState('SDN 2 Barukan');
   const [academicYearDraft, setAcademicYearDraft] = useState('2026/2027');
+  const [homeroomTeacherDraft, setHomeroomTeacherDraft] = useState(DEFAULT_HOMEROOM_TEACHER);
+  const [latestInfoDraft, setLatestInfoDraft] = useState(DEFAULT_SCHOOL_SETTINGS.latestInfo);
+  const [latestInfoLabelDraft, setLatestInfoLabelDraft] = useState(DEFAULT_LATEST_INFO_LABEL);
+  const [latestInfoActiveDraft, setLatestInfoActiveDraft] = useState(true);
+  const [latestInfoSpeedDraft, setLatestInfoSpeedDraft] = useState<RunningTextSpeed>(
+    DEFAULT_LATEST_INFO_SPEED,
+  );
+  const [latestInfoPauseOnHoverDraft, setLatestInfoPauseOnHoverDraft] = useState(
+    DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+  );
+  const [savingLatestInfo, setSavingLatestInfo] = useState(false);
+  const [showLatestInfoModal, setShowLatestInfoModal] = useState(false);
+  const prevDefaultTeacherRef = useRef(DEFAULT_HOMEROOM_TEACHER);
   const [uploadingImage, setUploadingImage] = useState(false);
+
+  const [teacherPwdDraft, setTeacherPwdDraft] = useState('');
+  const [teacherPwdConfirm, setTeacherPwdConfirm] = useState('');
+  const [showTeacherPwd, setShowTeacherPwd] = useState(false);
+  const [savingTeacherPwd, setSavingTeacherPwd] = useState(false);
+  const [teacherPwdNotice, setTeacherPwdNotice] = useState<string | null>(null);
+  const [teacherPwdError, setTeacherPwdError] = useState<string | null>(null);
 
   const flashSuccess = useCallback((msg: string) => {
     setErrorBanner(null);
@@ -288,6 +345,35 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     }, 4500);
   }, []);
 
+  const handlePermissionDenied = useCallback(async () => {
+    if (handlingDeniedRef.current) return;
+    handlingDeniedRef.current = true;
+    try {
+      const current = auth.currentUser;
+      if (!current) {
+        onSessionInvalidatedRef.current?.();
+        return;
+      }
+      await current.getIdToken(true);
+      const stillTeacher = await checkIsTeacherUser(current);
+      if (stillTeacher && !retriedAfterRefreshRef.current) {
+        retriedAfterRefreshRef.current = true;
+        setSubscriptionNonce((prev) => prev + 1);
+        return;
+      }
+      onSessionInvalidatedRef.current?.();
+    } catch (err) {
+      console.error('Teacher session validation failed after permission-denied:', err);
+      onSessionInvalidatedRef.current?.();
+    } finally {
+      handlingDeniedRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    retriedAfterRefreshRef.current = false;
+  }, [user?.uid]);
+
   // Core teacher Firestore subscriptions (schoolSettings, students, schedules)
   useEffect(() => {
     if (!user?.uid) return;
@@ -296,27 +382,63 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
 
     const unsubSettings = subscribeSchoolSettings((nextSettings) => {
       if (!mounted) return;
+      const prevTeacher = prevDefaultTeacherRef.current;
+      const nextTeacher = nextSettings.homeroomTeacher || DEFAULT_HOMEROOM_TEACHER;
+      prevDefaultTeacherRef.current = nextTeacher;
+
       setData((prev) => ({ ...prev, schoolSettings: nextSettings }));
       setSchoolNameDraft(nextSettings.schoolName);
       setAcademicYearDraft(nextSettings.academicYear);
-    });
-
-    const unsubStudents = subscribeAllStudents((studentsList) => {
-      if (!mounted) return;
-      studentsReady = true;
-      setData((prev) => ({ ...prev, students: studentsList }));
-      setSelectedNis((prev) =>
-        prev && studentsList.some((s) => s.nis === prev)
-          ? prev
-          : studentsList[0]?.nis ?? '',
+      setHomeroomTeacherDraft(nextTeacher);
+      setLatestInfoDraft(nextSettings.latestInfo);
+      setLatestInfoLabelDraft(nextSettings.latestInfoLabel || DEFAULT_LATEST_INFO_LABEL);
+      setLatestInfoActiveDraft(nextSettings.latestInfoActive);
+      setLatestInfoSpeedDraft(nextSettings.latestInfoSpeed || DEFAULT_LATEST_INFO_SPEED);
+      setLatestInfoPauseOnHoverDraft(
+        typeof nextSettings.latestInfoPauseOnHover === 'boolean'
+          ? nextSettings.latestInfoPauseOnHover
+          : DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
       );
-      setLoading(false);
+      setBulkAsasTeacher((cur) =>
+        cur === prevTeacher || cur === 'Ibu Ratna Dewi, S.Pd.' ? nextTeacher : cur,
+      );
+      setStudentAsasTeacher((cur) =>
+        cur === prevTeacher || cur === 'Ibu Ratna Dewi, S.Pd.' ? nextTeacher : cur,
+      );
+      setSchedForm((cur) =>
+        cur.teacher === prevTeacher || cur.teacher === 'Ibu Ratna Dewi, S.Pd.'
+          ? { ...cur, teacher: nextTeacher }
+          : cur,
+      );
     });
 
-    const unsubSchedules = subscribeAllSchedules((scheduleList) => {
-      if (!mounted) return;
-      setData((prev) => ({ ...prev, schedule: scheduleList }));
-    });
+    const unsubStudents = subscribeAllStudents(
+      (studentsList) => {
+        if (!mounted) return;
+        studentsReady = true;
+        retriedAfterRefreshRef.current = false;
+        setData((prev) => ({ ...prev, students: studentsList }));
+        setSelectedNis((prev) =>
+          prev && studentsList.some((s) => s.nis === prev)
+            ? prev
+            : studentsList[0]?.nis ?? '',
+        );
+        setLoading(false);
+      },
+      () => {
+        void handlePermissionDenied();
+      },
+    );
+
+    const unsubSchedules = subscribeAllSchedules(
+      (scheduleList) => {
+        if (!mounted) return;
+        setData((prev) => ({ ...prev, schedule: scheduleList }));
+      },
+      () => {
+        void handlePermissionDenied();
+      },
+    );
 
     const fallbackTimer = window.setTimeout(() => {
       if (mounted && !studentsReady) setLoading(false);
@@ -329,12 +451,38 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
       unsubStudents();
       unsubSchedules();
     };
-  }, [user?.uid]);
+  }, [user?.uid, subscriptionNonce, handlePermissionDenied]);
 
   const currentStudent = useMemo(
     () => data.students.find((s) => s.nis === selectedNis) ?? null,
     [data.students, selectedNis],
   );
+
+  // Auto-backfill & sync access codes / claim keys for NIS + Kode Unik login
+  useEffect(() => {
+    if (!user?.uid || data.students.length === 0) return;
+    const unchecked = data.students.filter(
+      (s) => !backfilledAccessNisRef.current.has(s.nis),
+    );
+    if (unchecked.length === 0) return;
+    for (const s of unchecked) {
+      backfilledAccessNisRef.current.add(s.nis);
+    }
+    void ensureStudentsHaveAccessCodes(data.students).catch((err) => {
+      console.error('Failed to backfill student access codes:', err);
+    });
+  }, [user?.uid, data.students]);
+
+  // Sync draft access codes when students list updates
+  useEffect(() => {
+    setDraftAccessCodes((prev) => {
+      const next: Record<string, string> = {};
+      for (const s of data.students) {
+        next[s.nis] = s.accessCode || prev[s.nis] || '';
+      }
+      return next;
+    });
+  }, [data.students]);
 
   useEffect(() => {
     if (currentStudent) {
@@ -347,7 +495,6 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     if (!user?.uid || !selectedNis) {
       setData((prev) => ({
         ...prev,
-        learningScores: [],
         messages: [],
       }));
       return;
@@ -356,47 +503,60 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     initialMsgLoadedRef.current = false;
     seenParentMsgIdsRef.current = new Set();
 
-    const unsubScores = subscribeLearningScores(selectedNis, 40, (list) => {
-      setData((prev) => ({ ...prev, learningScores: list }));
-    });
+    const unsubGrades = subscribeGrades(
+      selectedNis,
+      (studentGrades) => {
+        setData((prev) => {
+          const others = prev.grades.filter((g) => g.nis !== selectedNis);
+          return { ...prev, grades: [...others, ...studentGrades] };
+        });
+      },
+      () => {
+        void handlePermissionDenied();
+      },
+    );
 
-    const unsubGrades = subscribeGrades(selectedNis, (studentGrades) => {
-      setData((prev) => {
-        const others = prev.grades.filter((g) => g.nis !== selectedNis);
-        return { ...prev, grades: [...others, ...studentGrades] };
-      });
-    });
+    const unsubAtt = subscribeAttendance(
+      selectedNis,
+      (studentAtt) => {
+        setData((prev) => {
+          const others = prev.attendance.filter((a) => a.nis !== selectedNis);
+          return { ...prev, attendance: [...others, ...studentAtt] };
+        });
+      },
+      () => {
+        void handlePermissionDenied();
+      },
+    );
 
-    const unsubAtt = subscribeAttendance(selectedNis, (studentAtt) => {
-      setData((prev) => {
-        const others = prev.attendance.filter((a) => a.nis !== selectedNis);
-        return { ...prev, attendance: [...others, ...studentAtt] };
-      });
-    });
-
-    const unsubMsgs = subscribeMessages(selectedNis, (msgs) => {
-      setData((prev) => ({ ...prev, messages: msgs }));
-      if (!initialMsgLoadedRef.current) {
-        initialMsgLoadedRef.current = true;
+    const unsubMsgs = subscribeMessages(
+      selectedNis,
+      (msgs) => {
+        setData((prev) => ({ ...prev, messages: msgs }));
+        if (!initialMsgLoadedRef.current) {
+          initialMsgLoadedRef.current = true;
+          for (const m of msgs) seenParentMsgIdsRef.current.add(m.id);
+          return;
+        }
+        const newestParentMsg = msgs.find(
+          (m) => m.senderRole === 'parent' && !seenParentMsgIdsRef.current.has(m.id),
+        );
         for (const m of msgs) seenParentMsgIdsRef.current.add(m.id);
-        return;
-      }
-      const newestParentMsg = msgs.find(
-        (m) => m.senderRole === 'parent' && !seenParentMsgIdsRef.current.has(m.id),
-      );
-      for (const m of msgs) seenParentMsgIdsRef.current.add(m.id);
-      if (newestParentMsg) {
-        flashSuccess(`Pesan baru masuk dari ${newestParentMsg.senderName}.`);
-      }
-    });
+        if (newestParentMsg) {
+          flashSuccess(`Pesan baru masuk dari ${newestParentMsg.senderName}.`);
+        }
+      },
+      () => {
+        void handlePermissionDenied();
+      },
+    );
 
     return () => {
-      unsubScores();
       unsubGrades();
       unsubAtt();
       unsubMsgs();
     };
-  }, [user?.uid, selectedNis, flashSuccess]);
+  }, [user?.uid, selectedNis, subscriptionNonce, flashSuccess, handlePermissionDenied]);
 
   const activeClassName = currentStudent?.className ?? data?.students[0]?.className ?? '6';
 
@@ -420,36 +580,40 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
           return { ...prev, attendance: [...otherDates, ...Object.values(byNis)] };
         });
       })
-      .catch(() => {
-        // Handled by Firestore handler
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
+          void handlePermissionDenied();
+        } else {
+          console.error('Failed to fetch class attendance:', err);
+        }
       });
     return () => {
       active = false;
     };
-  }, [user?.uid, classStudents, bulkAttDate]);
+  }, [user?.uid, classStudents, bulkAttDate, subscriptionNonce, handlePermissionDenied]);
 
-  // Fetch class-wide grades for the active bulk rapor subject
+  // Fetch all class grades for ASAS bulk view and publication counts
   useEffect(() => {
-    if (!user?.uid || classStudents.length === 0 || !bulkGradeSubject.trim()) return;
+    if (!user?.uid || classStudents.length === 0) return;
     let active = true;
-    fetchClassGradesForSubject(classStudents, bulkGradeSubject)
-      .then((byNis) => {
+    fetchAllClassGrades(classStudents)
+      .then((allGrades) => {
         if (!active) return;
-        const cleanSubj = bulkGradeSubject.trim().toLowerCase();
-        setData((prev) => {
-          const otherSubjects = prev.grades.filter(
-            (g) => g.subject.toLowerCase() !== cleanSubj,
-          );
-          return { ...prev, grades: [...otherSubjects, ...Object.values(byNis)] };
-        });
+        setData((prev) => ({ ...prev, grades: allGrades }));
       })
-      .catch(() => {
-        // Handled by Firestore handler
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
+          void handlePermissionDenied();
+        } else {
+          console.error('Failed to fetch class grades:', err);
+        }
       });
     return () => {
       active = false;
     };
-  }, [user?.uid, classStudents, bulkGradeSubject]);
+  }, [user?.uid, classStudents, subscriptionNonce, handlePermissionDenied]);
 
   // Sync bulk attendance rows when date, class students, or saved attendance change
   const syncBulkAttendanceFromSaved = useCallback(() => {
@@ -469,66 +633,43 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     syncBulkAttendanceFromSaved();
   }, [syncBulkAttendanceFromSaved]);
 
-  // Sync bulk grade rows when subject or class students change
-  const syncBulkGradesFromSaved = useCallback(() => {
-    const cleanSubj = bulkGradeSubject.trim().toLowerCase();
-    const nextRows: Record<string, BulkGradeRow> = {};
+  // Sync bulk ASAS rows when subject, saved grades, or uploaded template draft change
+  const syncBulkAsasFromSaved = useCallback(() => {
+    const nextRows: Record<string, BulkAsasRow> = {};
     for (const s of classStudents) {
-      const existing = cleanSubj
-        ? data.grades.find(
-            (g) => g.nis === s.nis && g.subject.toLowerCase() === cleanSubj,
-          )
-        : undefined;
-      nextRows[s.nis] = existing
-        ? {
-            nis: s.nis,
-            selected: true,
-            tugas: existing.tugas,
-            uh: existing.uh,
-            uts: existing.uts,
-            uas: existing.uas,
-            description: existing.description,
-          }
-        : {
-            nis: s.nis,
-            selected: true,
-            tugas: 85,
-            uh: 85,
-            uts: 85,
-            uas: 85,
-            description: '',
-          };
-    }
-    setBulkGradeRows(nextRows);
-  }, [data.grades, classStudents, bulkGradeSubject]);
-
-  useEffect(() => {
-    syncBulkGradesFromSaved();
-  }, [syncBulkGradesFromSaved]);
-
-  // Sync bulk learning rows when classStudents change
-  useEffect(() => {
-    setLearningBulkRows((prev) => {
-      const next: Record<string, BulkLearningRow> = {};
-      for (const s of classStudents) {
-        next[s.nis] = prev[s.nis] ?? {
+      const uploaded = uploadedClassScores?.byNis[s.nis]?.[bulkAsasSubject];
+      const existing = data.grades.find(
+        (g) => g.nis === s.nis && normalizeAsasSubject(g.subject) === bulkAsasSubject,
+      );
+      if (uploaded) {
+        nextRows[s.nis] = {
+          nis: s.nis,
+          selected: true,
+          score: uploaded.score,
+          description: uploaded.description ?? existing?.description ?? '',
+        };
+      } else if (existing) {
+        nextRows[s.nis] = {
+          nis: s.nis,
+          selected: true,
+          score: existing.finalScore,
+          description: existing.description,
+        };
+      } else {
+        nextRows[s.nis] = {
           nis: s.nis,
           selected: true,
           score: 85,
-          note: '',
+          description: '',
         };
       }
-      return next;
-    });
-  }, [classStudents]);
+    }
+    setBulkAsasRows(nextRows);
+  }, [data.grades, classStudents, bulkAsasSubject, uploadedClassScores]);
 
-  const studentLearningScores = useMemo(
-    () =>
-      (data?.learningScores ?? [])
-        .filter((l) => l.nis === selectedNis)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    [data?.learningScores, selectedNis],
-  );
+  useEffect(() => {
+    syncBulkAsasFromSaved();
+  }, [syncBulkAsasFromSaved]);
 
   const studentGrades = useMemo(
     () =>
@@ -537,6 +678,21 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
         .sort((a, b) => a.subject.localeCompare(b.subject, 'id')),
     [data?.grades, selectedNis],
   );
+
+  // Sync 10-subject per-student ASAS rows when selected student or their grades change
+  useEffect(() => {
+    const slots = mapGradesToAsasSlots(studentGrades);
+    const next = {} as Record<AsasSubjectCode, StudentAsasRow>;
+    for (const { def, grade } of slots) {
+      next[def.code] = {
+        score: grade ? String(grade.finalScore) : '',
+        kkm: grade?.kkm ?? def.defaultKkm,
+        description: grade?.description ?? '',
+      };
+    }
+    setStudentAsasRows(next);
+    setStudentUploadNotice(null);
+  }, [selectedNis, studentGrades]);
 
   const studentAttendance = useMemo(
     () =>
@@ -570,35 +726,32 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     return counts;
   }, [classStudents, bulkAttRows]);
 
-  const selectedBulkLearningCount = useMemo(
-    () => classStudents.filter((s) => learningBulkRows[s.nis]?.selected).length,
-    [classStudents, learningBulkRows],
+  const selectedBulkAsasCount = useMemo(
+    () => classStudents.filter((s) => bulkAsasRows[s.nis]?.selected).length,
+    [classStudents, bulkAsasRows],
   );
 
-  const selectedBulkGradeCount = useMemo(
-    () => classStudents.filter((s) => bulkGradeRows[s.nis]?.selected).length,
-    [classStudents, bulkGradeRows],
-  );
+  const studentAsasSummary = useMemo(() => {
+    const filledScores: number[] = [];
+    for (const def of ASAS_SUBJECTS) {
+      const raw = studentAsasRows[def.code]?.score.trim() ?? '';
+      if (!raw) continue;
+      const num = Number(raw);
+      if (!Number.isNaN(num)) {
+        filledScores.push(Math.max(0, Math.min(100, Math.round(num))));
+      }
+    }
+    const avg =
+      filledScores.length > 0
+        ? (filledScores.reduce((a, b) => a + b, 0) / filledScores.length).toFixed(1)
+        : '-';
+    return { filledCount: filledScores.length, avg };
+  }, [studentAsasRows]);
 
   const publishedRaporCount = useMemo(
     () => classStudents.filter((s) => s.raporPublished).length,
     [classStudents],
   );
-
-  const previewFinalScore = Math.round(
-    gradeForm.tugas * 0.2 +
-      gradeForm.uh * 0.25 +
-      gradeForm.uts * 0.25 +
-      gradeForm.uas * 0.3,
-  );
-  const previewPredicate =
-    previewFinalScore >= 90
-      ? 'A'
-      : previewFinalScore >= 80
-      ? 'B'
-      : previewFinalScore >= 75
-      ? 'C'
-      : 'D';
 
   async function handleSeedSampleData() {
     setSeedingSample(true);
@@ -607,7 +760,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
       const seeded = await seedInitialSchoolData(user.uid);
       if (seeded) {
         flashSuccess(
-          'Data contoh Kelas 6 SDN 2 Barukan (3 siswa, nilai, jadwal, absensi) berhasil dimuat ke Firestore.',
+          'Data contoh ASAS Semester Ganjil Kelas 6 SDN 2 Barukan (3 siswa, 10 mapel ASAS, jadwal, absensi) berhasil dimuat ke Firestore.',
         );
       } else {
         flashSuccess('Data contoh sudah pernah dimuat sebelumnya.');
@@ -621,106 +774,393 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     }
   }
 
-  async function handleSaveBulkLearningScores(e: React.FormEvent) {
+  async function handleSaveBulkAsas(e: React.FormEvent) {
     e.preventDefault();
-    if (!learningBulkSubject.trim() || !learningBulkTitle.trim() || !learningBulkTeacher.trim()) {
-      setErrorBanner('Lengkapi mata pelajaran, judul materi, dan guru pengampu.');
+    if (!bulkAsasTeacher.trim()) {
+      setErrorBanner('Isi nama guru pengampu terlebih dahulu.');
       return;
     }
 
     const entries = classStudents
-      .filter((s) => learningBulkRows[s.nis]?.selected)
+      .filter((s) => bulkAsasRows[s.nis]?.selected)
       .map((s) => {
-        const row = learningBulkRows[s.nis];
+        const row = bulkAsasRows[s.nis];
         return {
           nis: s.nis,
           score: row.score,
-          note: row.note.trim() || undefined,
+          description: row.description.trim() || undefined,
         };
       });
 
     if (entries.length === 0) {
-      setErrorBanner('Pilih minimal satu siswa untuk diinput nilainya.');
+      setErrorBanner('Pilih minimal satu siswa untuk disimpan nilai ASAS-nya.');
       return;
     }
 
-    setSavingBulkLearning(true);
+    setSavingBulkAsas(true);
     setErrorBanner(null);
     try {
-      const savedCount = await saveBulkLearningScores({
-        subject: learningBulkSubject.trim(),
-        assessmentType: learningBulkType,
-        title: learningBulkTitle.trim(),
-        kkm: learningBulkKkm,
-        teacherName: learningBulkTeacher.trim(),
-        date: learningBulkDate,
-        defaultNote: learningBulkDefaultNote.trim(),
+      const studentsByNis = new Map(classStudents.map((s) => [s.nis, s]));
+      const count = await saveBulkAsasSubjectScores({
+        subject: bulkAsasSubject,
+        teacherName: bulkAsasTeacher.trim(),
+        kkm: bulkAsasKkm,
+        defaultDescription: bulkAsasDefaultDesc.trim(),
+        publishToParents: bulkAsasPublish,
+        studentsByNis,
         entries,
       });
 
-      setLearningBulkTitle('');
-      setLearningBulkDefaultNote('');
+      const allGrades = await fetchAllClassGrades(classStudents);
+      setData((prev) => ({ ...prev, grades: allGrades }));
+      if (uploadedClassScores?.kind === 'per-subject') {
+        setUploadedClassScores(null);
+      }
+
       flashSuccess(
-        `Nilai ${learningBulkType} ${learningBulkSubject.trim()} untuk ${savedCount} siswa tersimpan di Firestore & langsung masuk ke daftar 10 nilai terbaru orang tua.`,
+        bulkAsasPublish
+          ? `Nilai ASAS ${bulkAsasSubject} untuk ${count} siswa tersimpan & langsung tampil di akun orang tua.`
+          : `Nilai ASAS ${bulkAsasSubject} untuk ${count} siswa tersimpan sebagai draf.`,
       );
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal menyimpan nilai pembelajaran kelompok.',
+        err instanceof Error ? err.message : 'Gagal menyimpan nilai ASAS per mapel.',
       );
     } finally {
-      setSavingBulkLearning(false);
+      setSavingBulkAsas(false);
     }
   }
 
-  async function handleSaveSingleLearningScore(e: React.FormEvent) {
-    e.preventDefault();
-    if (!selectedNis) return;
-    if (!learningSingleForm.subject.trim() || !learningSingleForm.title.trim()) {
-      setErrorBanner('Isi mata pelajaran dan judul materi penilaian.');
+  async function processBulkTemplateFile(file: File) {
+    if (classStudents.length === 0) {
+      setErrorBanner('Belum ada daftar siswa di kelas untuk dicocokkan dengan file upload.');
       return;
     }
 
-    setSavingSingleLearning(true);
+    setUploadingTemplate(true);
     setErrorBanner(null);
     try {
-      await saveSingleLearningScore({
-        nis: selectedNis,
-        subject: learningSingleForm.subject.trim(),
-        assessmentType: learningSingleForm.assessmentType,
-        title: learningSingleForm.title.trim(),
-        score: learningSingleForm.score,
-        kkm: learningSingleForm.kkm,
-        teacherName: learningSingleForm.teacherName.trim(),
-        date: learningSingleForm.date,
-        note: learningSingleForm.note.trim(),
+      const parsed = await parseAsasUploadFile({
+        file,
+        students: classStudents,
+        preferredMode: 'class',
+        targetStudent: currentStudent,
       });
 
-      setLearningSingleForm((prev) => ({
-        ...prev,
-        title: '',
-        note: '',
-      }));
-      flashSuccess(
-        `Nilai ${learningSingleForm.assessmentType} ${learningSingleForm.subject.trim()} (${learningSingleForm.score}) tersimpan & tampil di akun orang tua.`,
-      );
+      if (parsed.kind === 'per-subject') {
+        if (parsed.entries.length === 0) {
+          setErrorBanner(
+            `Tidak ada baris nilai valid yang cocok dengan daftar siswa Kelas ${activeClassName}. Pastikan kolom NIS atau Nama Siswa sesuai template.`,
+          );
+          return;
+        }
+        const targetSubj = parsed.detectedSubject ?? bulkAsasSubject;
+        const byNis: Record<
+          string,
+          Partial<Record<AsasSubjectCode, { score: number; description?: string }>>
+        > = {};
+        for (const row of parsed.entries) {
+          byNis[row.nis] = {
+            [targetSubj]: { score: row.score, description: row.description },
+          };
+        }
+        setUploadedClassScores({
+          fileName: parsed.fileName,
+          kind: 'per-subject',
+          detectedSubjects: [targetSubj],
+          byNis,
+          matchedCount: parsed.entries.length,
+          unmatchedNames: parsed.unmatchedNames,
+          invalidValues: parsed.invalidValues,
+        });
+        if (targetSubj !== bulkAsasSubject) {
+          setBulkAsasSubject(targetSubj);
+        }
+        flashSuccess(
+          `${parsed.entries.length} nilai ASAS ${targetSubj} otomatis terisi ke formulir dari "${parsed.fileName}".`,
+        );
+        return;
+      }
+
+      if (parsed.kind === 'matrix') {
+        if (parsed.entries.length === 0) {
+          setErrorBanner(
+            `Tidak ada nilai siswa yang cocok pada file 10 mapel "${parsed.fileName}".`,
+          );
+          return;
+        }
+        const byNis: Record<
+          string,
+          Partial<Record<AsasSubjectCode, { score: number; description?: string }>>
+        > = {};
+        for (const row of parsed.entries) {
+          const mapForStudent: Partial<
+            Record<AsasSubjectCode, { score: number; description?: string }>
+          > = {};
+          for (const subj of parsed.detectedSubjects) {
+            const val = row.scores[subj];
+            if (typeof val === 'number') {
+              mapForStudent[subj] = { score: val };
+            }
+          }
+          byNis[row.nis] = mapForStudent;
+        }
+        setUploadedClassScores({
+          fileName: parsed.fileName,
+          kind: 'matrix',
+          detectedSubjects: parsed.detectedSubjects,
+          byNis,
+          matchedCount: parsed.entries.length,
+          unmatchedNames: parsed.unmatchedNames,
+          invalidValues: parsed.invalidValues,
+        });
+        if (
+          parsed.detectedSubjects.length > 0 &&
+          !parsed.detectedSubjects.includes(bulkAsasSubject)
+        ) {
+          setBulkAsasSubject(parsed.detectedSubjects[0]);
+        }
+        flashSuccess(
+          `${parsed.entries.length} siswa (${parsed.detectedSubjects.length} mapel ASAS) terisi otomatis dari "${parsed.fileName}".`,
+        );
+        return;
+      }
+
+      // If teacher uploaded a per-student file while on class view
+      if (parsed.kind === 'per-student' && currentStudent) {
+        if (parsed.entries.length === 0) {
+          setErrorBanner('Tidak ada nilai valid ditemukan pada berkas tersebut.');
+          return;
+        }
+        const byNis: Record<
+          string,
+          Partial<Record<AsasSubjectCode, { score: number; description?: string }>>
+        > = { [currentStudent.nis]: {} };
+        const detectedSubjects: AsasSubjectCode[] = [];
+        for (const entry of parsed.entries) {
+          byNis[currentStudent.nis][entry.subject] = {
+            score: entry.score,
+            description: entry.description,
+          };
+          detectedSubjects.push(entry.subject);
+        }
+        setUploadedClassScores({
+          fileName: parsed.fileName,
+          kind: 'matrix',
+          detectedSubjects,
+          byNis,
+          matchedCount: 1,
+          unmatchedNames: [],
+          invalidValues: parsed.invalidValues,
+        });
+        if (!detectedSubjects.includes(bulkAsasSubject) && detectedSubjects[0]) {
+          setBulkAsasSubject(detectedSubjects[0]);
+        }
+        flashSuccess(
+          `${parsed.entries.length} nilai ASAS milik ${currentStudent.name} otomatis terisi dari "${parsed.fileName}".`,
+        );
+      }
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal menyimpan nilai pembelajaran.',
+        err instanceof Error ? err.message : 'Gagal membaca file nilai yang diupload.',
       );
     } finally {
-      setSavingSingleLearning(false);
+      setUploadingTemplate(false);
     }
   }
 
-  async function handleDeleteLearningScore(id: string) {
-    if (!selectedNis) return;
+  async function handleSaveUploadedMatrix() {
+    if (!uploadedClassScores) return;
+    setSavingMatrixAsas(true);
+    setErrorBanner(null);
     try {
-      await deleteLearningScore(selectedNis, id);
-      flashSuccess('Nilai pembelajaran dihapus.');
+      const studentsByNis = new Map(classStudents.map((s) => [s.nis, s]));
+      const entries = Object.entries(uploadedClassScores.byNis).map(([nis, subjMap]) => ({
+        nis,
+        scores: Object.entries(subjMap)
+          .filter(([, v]) => Boolean(v))
+          .map(([subject, v]) => ({ subject, score: v!.score })),
+      }));
+
+      const { studentCount, gradeCount } = await saveBulkAsasMatrixScores({
+        teacherName: bulkAsasTeacher.trim(),
+        kkmBySubject,
+        publishToParents: bulkAsasPublish,
+        studentsByNis,
+        entries,
+      });
+
+      const allGrades = await fetchAllClassGrades(classStudents);
+      setData((prev) => ({ ...prev, grades: allGrades }));
+      setUploadedClassScores(null);
+
+      flashSuccess(
+        bulkAsasPublish
+          ? `${gradeCount} nilai ASAS (${studentCount} siswa) tersimpan & langsung dipublikasikan ke akun orang tua.`
+          : `${gradeCount} nilai ASAS (${studentCount} siswa) tersimpan sebagai draf.`,
+      );
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal menghapus nilai pembelajaran.',
+        err instanceof Error ? err.message : 'Gagal menyimpan seluruh nilai ASAS dari file.',
       );
+    } finally {
+      setSavingMatrixAsas(false);
+    }
+  }
+
+  async function processStudentTemplateFile(file: File) {
+    if (!currentStudent) return;
+    setUploadingTemplate(true);
+    setErrorBanner(null);
+    try {
+      const parsed = await parseAsasUploadFile({
+        file,
+        students: classStudents,
+        preferredMode: 'student',
+        targetStudent: currentStudent,
+      });
+
+      if (parsed.kind === 'per-student') {
+        if (parsed.entries.length === 0) {
+          setErrorBanner(
+            `Tidak ada nilai mapel ASAS yang cocok pada berkas "${parsed.fileName}".`,
+          );
+          return;
+        }
+        setStudentAsasRows((prev) => {
+          const next = { ...prev };
+          for (const entry of parsed.entries) {
+            next[entry.subject] = {
+              score: String(entry.score),
+              kkm:
+                entry.kkm ??
+                next[entry.subject]?.kkm ??
+                getDefaultKkmForSubject(entry.subject),
+              description: entry.description ?? next[entry.subject]?.description ?? '',
+            };
+          }
+          return next;
+        });
+        setStudentUploadNotice({
+          fileName: parsed.fileName,
+          filledCount: parsed.entries.length,
+          unmatchedSubjects: parsed.unmatchedSubjects,
+          invalidValues: parsed.invalidValues,
+        });
+        flashSuccess(
+          `${parsed.entries.length} nilai ASAS untuk ${currentStudent.name} otomatis terisi dari "${parsed.fileName}".`,
+        );
+        return;
+      }
+
+      if (parsed.kind === 'per-subject') {
+        const matched = parsed.entries.find((e) => e.nis === currentStudent.nis);
+        const subj = parsed.detectedSubject;
+        if (!matched || !subj) {
+          setErrorBanner(
+            `File tidak memuat baris untuk ${currentStudent.name} atau kolom mata pelajaran tidak dikenali. Gunakan "Template 10 Mapel Siswa".`,
+          );
+          return;
+        }
+        setStudentAsasRows((prev) => ({
+          ...prev,
+          [subj]: {
+            score: String(matched.score),
+            kkm: prev[subj]?.kkm ?? getDefaultKkmForSubject(subj),
+            description: matched.description ?? prev[subj]?.description ?? '',
+          },
+        }));
+        setStudentUploadNotice({
+          fileName: parsed.fileName,
+          filledCount: 1,
+          unmatchedSubjects: [],
+          invalidValues: parsed.invalidValues,
+        });
+        flashSuccess(
+          `Nilai ASAS ${subj} milik ${currentStudent.name} terisi otomatis (${matched.score}).`,
+        );
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal membaca file nilai siswa.',
+      );
+    } finally {
+      setUploadingTemplate(false);
+    }
+  }
+
+  async function handleSaveStudentAllAsas(e: React.FormEvent) {
+    e.preventDefault();
+    if (!currentStudent) return;
+
+    const entries: Array<{
+      subject: string;
+      score: number;
+      kkm: number;
+      description?: string;
+    }> = [];
+    for (const def of ASAS_SUBJECTS) {
+      const row = studentAsasRows[def.code];
+      const rawScore = row?.score.trim() ?? '';
+      if (!rawScore) continue;
+      const numeric = Number(rawScore);
+      if (Number.isNaN(numeric) || numeric < 0 || numeric > 100) {
+        setErrorBanner(`Nilai ASAS ${def.code} harus berupa angka 0–100.`);
+        return;
+      }
+      const subjectKkm = Math.max(
+        0,
+        Math.min(100, Math.round(Number(row.kkm ?? def.defaultKkm))),
+      );
+      entries.push({
+        subject: def.code,
+        score: Math.round(numeric),
+        kkm: subjectKkm,
+        description: row.description.trim() || undefined,
+      });
+    }
+
+    if (entries.length === 0) {
+      setErrorBanner('Isi minimal satu nilai mata pelajaran ASAS untuk disimpan.');
+      return;
+    }
+
+    setSavingStudentAsas(true);
+    setErrorBanner(null);
+    try {
+      const count = await saveStudentAllAsasScores({
+        student: currentStudent,
+        teacherName: studentAsasTeacher.trim() || currentStudent.homeroomTeacher,
+        publishToParents: studentAsasPublish,
+        entries,
+      });
+
+      const allGrades = await fetchAllClassGrades(classStudents);
+      setData((prev) => ({ ...prev, grades: allGrades }));
+
+      flashSuccess(
+        studentAsasPublish
+          ? `${count} nilai ASAS Semester Ganjil milik ${currentStudent.name} tersimpan & dipublikasikan ke orang tua.`
+          : `${count} nilai ASAS milik ${currentStudent.name} tersimpan sebagai draf.`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan nilai ASAS siswa.',
+      );
+    } finally {
+      setSavingStudentAsas(false);
+    }
+  }
+
+  async function handleDeleteGrade(id: string) {
+    if (!selectedNis) return;
+    try {
+      await deleteSubjectGrade(selectedNis, id);
+      const allGrades = await fetchAllClassGrades(classStudents);
+      setData((prev) => ({ ...prev, grades: allGrades }));
+      flashSuccess('Nilai ASAS mata pelajaran tersebut dihapus.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Gagal menghapus nilai ASAS.');
     }
   }
 
@@ -733,12 +1173,12 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
       await toggleStudentRaporPublish(target, published);
       flashSuccess(
         published
-          ? `Rapor ${target.name} berhasil dipublikasikan ke orang tua.`
-          : `Publikasi rapor ${target.name} ditarik kembali ke status draf.`,
+          ? `Hasil ASAS ${target.name} berhasil dipublikasikan ke orang tua.`
+          : `Publikasi hasil ASAS ${target.name} ditarik kembali ke status draf.`,
       );
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal mengubah status publikasi rapor.',
+        err instanceof Error ? err.message : 'Gagal mengubah status publikasi hasil ASAS.',
       );
     } finally {
       setPublishingRaporNis(null);
@@ -752,70 +1192,15 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
       const updatedCount = await bulkToggleRaporPublish(classStudents, published);
       flashSuccess(
         published
-          ? `Rapor ${updatedCount} siswa Kelas ${activeClassName} dipublikasikan serentak ke orang tua.`
-          : `Publikasi rapor ${updatedCount} siswa Kelas ${activeClassName} ditarik ke status draf.`,
+          ? `Hasil ASAS ${updatedCount} siswa Kelas ${activeClassName} dipublikasikan serentak ke orang tua.`
+          : `Publikasi hasil ASAS ${updatedCount} siswa Kelas ${activeClassName} ditarik ke status draf.`,
       );
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal memperbarui publikasi rapor massal.',
+        err instanceof Error ? err.message : 'Gagal memperbarui publikasi hasil ASAS massal.',
       );
     } finally {
       setPublishingBulkRapor(false);
-    }
-  }
-
-  async function handleSaveGrade(e: React.FormEvent) {
-    e.preventDefault();
-    if (!currentStudent) return;
-    if (!gradeForm.subject.trim()) {
-      setErrorBanner('Isi nama mata pelajaran terlebih dahulu.');
-      return;
-    }
-    setErrorBanner(null);
-
-    try {
-      const { finalScore } = await saveSingleSubjectGrade({
-        gradeId: editingGradeId,
-        student: currentStudent,
-        subject: gradeForm.subject,
-        teacherName: gradeForm.teacherName,
-        kkm: gradeForm.kkm,
-        tugas: gradeForm.tugas,
-        uh: gradeForm.uh,
-        uts: gradeForm.uts,
-        uas: gradeForm.uas,
-        description: gradeForm.description,
-      });
-
-      const savedSubject = gradeForm.subject.trim();
-      setEditingGradeId(null);
-      setGradeForm({
-        subject: '',
-        teacherName: 'Ibu Ratna Dewi, S.Pd.',
-        kkm: 75,
-        tugas: 85,
-        uh: 85,
-        uts: 85,
-        uas: 85,
-        description: '',
-      });
-      flashSuccess(
-        currentStudent.raporPublished
-          ? `Nilai rapor ${savedSubject} (${finalScore}) diperbarui ke tampilan orang tua.`
-          : `Nilai rapor ${savedSubject} (${finalScore}) disimpan sebagai draf (belum dipublikasikan).`,
-      );
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Gagal menyimpan nilai rapor.');
-    }
-  }
-
-  async function handleDeleteGrade(id: string) {
-    if (!selectedNis) return;
-    try {
-      await deleteSubjectGrade(selectedNis, id);
-      flashSuccess('Nilai mata pelajaran rapor dihapus.');
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Gagal menghapus nilai rapor.');
     }
   }
 
@@ -836,65 +1221,6 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Gagal mencatat absensi.');
-    }
-  }
-
-  async function handleSaveBulkGrades(e: React.FormEvent) {
-    e.preventDefault();
-    if (!bulkGradeSubject.trim() || !bulkGradeTeacher.trim()) {
-      setErrorBanner('Isi mata pelajaran dan guru pengampu terlebih dahulu.');
-      return;
-    }
-    const entries = classStudents
-      .filter((s) => bulkGradeRows[s.nis]?.selected)
-      .map((s) => {
-        const row = bulkGradeRows[s.nis];
-        return {
-          nis: s.nis,
-          tugas: row.tugas,
-          uh: row.uh,
-          uts: row.uts,
-          uas: row.uas,
-          description: row.description.trim() || undefined,
-        };
-      });
-
-    if (entries.length === 0) {
-      setErrorBanner('Pilih minimal satu siswa untuk disimpan nilainya.');
-      return;
-    }
-
-    setSavingBulkGrades(true);
-    setErrorBanner(null);
-    try {
-      const studentsByNis = new Map(classStudents.map((s) => [s.nis, s]));
-      const count = await saveBulkSubjectGrades({
-        subject: bulkGradeSubject.trim(),
-        teacherName: bulkGradeTeacher.trim(),
-        kkm: bulkGradeKkm,
-        defaultDescription: bulkGradeDefaultDesc.trim(),
-        studentsByNis,
-        entries,
-      });
-
-      const refreshed = await fetchClassGradesForSubject(classStudents, bulkGradeSubject);
-      const cleanSubj = bulkGradeSubject.trim().toLowerCase();
-      setData((prev) => {
-        const otherSubjects = prev.grades.filter(
-          (g) => g.subject.toLowerCase() !== cleanSubj,
-        );
-        return { ...prev, grades: [...otherSubjects, ...Object.values(refreshed)] };
-      });
-
-      flashSuccess(
-        `Nilai rapor ${bulkGradeSubject.trim()} untuk ${count} siswa tersimpan. Klik "Publish Rapor" bila siap ditampilkan ke orang tua.`,
-      );
-    } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : 'Gagal menyimpan nilai kelompok.',
-      );
-    } finally {
-      setSavingBulkGrades(false);
     }
   }
 
@@ -990,6 +1316,22 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
     }
   }
 
+  function openAddStudentModal() {
+    const used = new Set(
+      data.students.map((s) => normalizeAccessCode(s.accessCode)).filter(Boolean),
+    );
+    setNewStudent({
+      nis: '',
+      name: '',
+      birthDate: '',
+      className: activeClassName || '6',
+      parentName: '',
+      homeroomTeacher: data.schoolSettings.homeroomTeacher || DEFAULT_HOMEROOM_TEACHER,
+      accessCode: generateUniqueAccessCode(used),
+    });
+    setShowAddStudent(true);
+  }
+
   async function handleCreateStudent(e: React.FormEvent) {
     e.preventDefault();
     setErrorBanner(null);
@@ -1007,10 +1349,171 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
         birthDate: '',
         className: '6',
         parentName: '',
+        homeroomTeacher: data.schoolSettings.homeroomTeacher || DEFAULT_HOMEROOM_TEACHER,
+        accessCode: '',
       });
-      flashSuccess(`Siswa ${created.name} (NIS ${created.nis}) berhasil didaftarkan.`);
+      flashSuccess(
+        `Siswa ${created.name} (NIS ${created.nis}) berhasil didaftarkan · Kode Unik Login: ${created.accessCode}`,
+      );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Gagal menambah siswa.');
+    }
+  }
+
+  function openStudentImportModal() {
+    setStudentImportError(null);
+    setShowStudentImportModal(true);
+  }
+
+  async function processStudentImportFile(file: File) {
+    setParsingStudentFile(true);
+    setStudentImportError(null);
+    try {
+      const result = await parseStudentImportFile({
+        file,
+        defaultClassName: activeClassName || '6',
+      });
+      const existingNisSet = new Set(
+        data.students.map((s) => s.nis.trim().toLowerCase()),
+      );
+      const usedCodes = new Set(
+        data.students.map((s) => normalizeAccessCode(s.accessCode)).filter(Boolean),
+      );
+      const seenNisInFile = new Set<string>();
+
+      const enriched = result.rows.map((row) => {
+        const nisKey = row.nis.trim().toLowerCase();
+        const isExistingDup = existingNisSet.has(nisKey);
+        const isFileDup = nisKey ? seenNisInFile.has(nisKey) : false;
+        if (nisKey) seenNisInFile.add(nisKey);
+
+        let code = row.accessCode ? normalizeAccessCode(row.accessCode) : '';
+        if (!code) {
+          code = generateUniqueAccessCode(usedCodes);
+        }
+        usedCodes.add(code);
+
+        const nextWarnings = [...row.warnings];
+        if (isExistingDup) {
+          nextWarnings.push('NIS sudah terdaftar di kelas');
+        } else if (isFileDup) {
+          nextWarnings.push('NIS duplikat di dalam file');
+        }
+
+        return {
+          ...row,
+          accessCode: code,
+          selected: row.selected && !isExistingDup && !isFileDup,
+          warnings: nextWarnings,
+        };
+      });
+
+      setStudentImportFileName(result.fileName);
+      setStudentImportRows(enriched);
+    } catch (err) {
+      setStudentImportError(
+        err instanceof Error ? err.message : 'Gagal membaca file template siswa.',
+      );
+    } finally {
+      setParsingStudentFile(false);
+    }
+  }
+
+  async function handleSaveBulkStudents(e: React.FormEvent) {
+    e.preventDefault();
+    const chosen = studentImportRows.filter((r) => r.selected);
+    if (chosen.length === 0) {
+      setStudentImportError('Pilih minimal 1 baris siswa yang valid untuk disimpan.');
+      return;
+    }
+
+    setSavingBulkStudents(true);
+    setStudentImportError(null);
+    setErrorBanner(null);
+
+    try {
+      const result = await createStudentsBulk({
+        rows: chosen.map((r) => ({
+          nis: r.nis,
+          name: r.name,
+          birthDate: r.birthDate,
+          className: r.className,
+          parentName: r.parentName,
+          accessCode: r.accessCode,
+        })),
+        schoolSettings: data.schoolSettings,
+        existingStudents: data.students,
+        homeroomTeacher:
+          data.schoolSettings.homeroomTeacher || DEFAULT_HOMEROOM_TEACHER,
+      });
+
+      if (result.created.length > 0) {
+        setSelectedNis(result.created[0].nis);
+      }
+
+      setShowStudentImportModal(false);
+      setStudentImportRows([]);
+      setStudentImportFileName(null);
+
+      const skippedMsg =
+        result.skippedNis.length > 0
+          ? ` (${result.skippedNis.length} NIS duplikat dilewati)`
+          : '';
+      flashSuccess(
+        `${result.created.length} siswa berhasil diimpor dari template beserta Kode Unik login otomatis${skippedMsg}.`,
+      );
+    } catch (err) {
+      setStudentImportError(
+        err instanceof Error ? err.message : 'Gagal menyimpan data siswa secara massal.',
+      );
+    } finally {
+      setSavingBulkStudents(false);
+    }
+  }
+
+  async function handleSaveStudentAccessCode(student: StudentRecord, customCode?: string) {
+    setBusyAccessNis(student.nis);
+    setErrorBanner(null);
+    try {
+      const savedCode = await updateStudentAccessCode({
+        student,
+        nextAccessCode: customCode,
+        existingStudents: data.students,
+      });
+      setDraftAccessCodes((prev) => ({ ...prev, [student.nis]: savedCode }));
+      flashSuccess(
+        `Kode unik login untuk ${student.name} (NIS ${student.nis}) diperbarui menjadi ${savedCode}.`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal memperbarui kode unik siswa.',
+      );
+    } finally {
+      setBusyAccessNis(null);
+    }
+  }
+
+  async function handleCopyParentLoginInfo(student: StudentRecord) {
+    const appOrigin =
+      typeof window !== 'undefined' ? window.location.origin : 'Portal RaporKu';
+    const text = [
+      `Yth. ${student.parentName},`,
+      `Berikut akses login Portal Hasil ASAS ${student.schoolName}:`,
+      `Link Aplikasi: ${appOrigin}`,
+      `Nama Siswa: ${student.name} (Kelas ${student.className})`,
+      `NIS: ${student.nis}`,
+      `Kode Unik / Password: ${student.accessCode || '(belum diatur)'}`,
+    ].join('\n');
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLoginNis(student.nis);
+      window.setTimeout(() => {
+        setCopiedLoginNis((cur) => (cur === student.nis ? null : cur));
+      }, 2500);
+      flashSuccess(`Info login orang tua ${student.name} tersalin ke clipboard.`);
+    } catch {
+      setErrorBanner('Browser tidak mengizinkan salin otomatis. Salin kode secara manual.');
     }
   }
 
@@ -1085,22 +1588,137 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
 
   async function handleSaveSchoolSettings(e: React.FormEvent) {
     e.preventDefault();
-    if (!schoolNameDraft.trim() || !academicYearDraft.trim()) return;
+    if (!schoolNameDraft.trim() || !academicYearDraft.trim() || !homeroomTeacherDraft.trim()) {
+      return;
+    }
     setErrorBanner(null);
     try {
       const nextSettings: SchoolSettings = {
         ...data.schoolSettings,
         schoolName: schoolNameDraft.trim(),
         academicYear: academicYearDraft.trim(),
+        homeroomTeacher: homeroomTeacherDraft.trim(),
       };
       await updateSchoolSettings(nextSettings, data.students);
       flashSuccess(
-        `Identitas ${nextSettings.schoolName} (Tahun Pelajaran ${nextSettings.academicYear}) disimpan.`,
+        `Identitas ${nextSettings.schoolName}, wali kelas ${nextSettings.homeroomTeacher}, dan Tahun Pelajaran ${nextSettings.academicYear} disimpan.`,
       );
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Gagal menyimpan pengaturan sekolah.',
       );
+    }
+  }
+
+  async function handleSaveLatestInfo(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanText = latestInfoDraft.trim();
+    if (latestInfoActiveDraft && !cleanText) {
+      setErrorBanner('Isi teks Info Terbaru terlebih dahulu sebelum mengaktifkan tampilan.');
+      return;
+    }
+
+    setSavingLatestInfo(true);
+    setErrorBanner(null);
+    try {
+      await updateLatestSchoolInfo({
+        latestInfo: cleanText,
+        latestInfoLabel: latestInfoLabelDraft.trim() || DEFAULT_LATEST_INFO_LABEL,
+        latestInfoActive: latestInfoActiveDraft && cleanText.length > 0,
+        latestInfoSpeed: latestInfoSpeedDraft,
+        latestInfoPauseOnHover: latestInfoPauseOnHoverDraft,
+        currentSettings: data.schoolSettings,
+      });
+      setShowLatestInfoModal(false);
+      flashSuccess(
+        latestInfoActiveDraft && cleanText
+          ? 'Info Terbaru (running text) berhasil disimpan dan langsung tampil untuk orang tua.'
+          : 'Tampilan Info Terbaru (running text) dinonaktifkan.',
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Gagal menyimpan Info Terbaru.',
+      );
+    } finally {
+      setSavingLatestInfo(false);
+    }
+  }
+
+  async function handleSaveTeacherPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setTeacherPwdError(null);
+    setTeacherPwdNotice(null);
+
+    if (!user.email) {
+      setTeacherPwdError('Email akun wali kelas tidak ditemukan.');
+      return;
+    }
+    if (teacherPwdDraft.length < 6) {
+      setTeacherPwdError('Password minimal 6 karakter.');
+      return;
+    }
+    if (teacherPwdDraft !== teacherPwdConfirm) {
+      setTeacherPwdError('Konfirmasi password tidak cocok.');
+      return;
+    }
+
+    setSavingTeacherPwd(true);
+    const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+    const hasGoogleProvider = user.providerData.some((p) => p.providerId === 'google.com');
+
+    try {
+      if (hasPasswordProvider) {
+        try {
+          await updatePassword(user, teacherPwdDraft);
+        } catch (innerErr) {
+          const code = (innerErr as { code?: string })?.code ?? '';
+          if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+            await reauthenticateWithPopup(user, googleProvider);
+            await updatePassword(user, teacherPwdDraft);
+          } else {
+            throw innerErr;
+          }
+        }
+      } else {
+        const cred = EmailAuthProvider.credential(user.email, teacherPwdDraft);
+        try {
+          await linkWithCredential(user, cred);
+        } catch (innerErr) {
+          const code = (innerErr as { code?: string })?.code ?? '';
+          if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+            await reauthenticateWithPopup(user, googleProvider);
+            await linkWithCredential(user, cred);
+          } else if (code === 'auth/provider-already-linked') {
+            await updatePassword(user, teacherPwdDraft);
+          } else {
+            throw innerErr;
+          }
+        }
+      }
+
+      await user.getIdToken(true);
+      setTeacherPwdDraft('');
+      setTeacherPwdConfirm('');
+      const okMsg = `Password login untuk ${user.email} berhasil disimpan. Sekarang Anda dapat masuk memakai Username/Email & Password.`;
+      setTeacherPwdNotice(okMsg);
+      flashSuccess(okMsg);
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/operation-not-allowed') {
+        setTeacherPwdError(
+          'Penyedia login Email/Password belum diaktifkan di Firebase Console (Authentication → Sign-in method → Email/Password → Enable).',
+        );
+      } else if (code === 'auth/requires-recent-login') {
+        setTeacherPwdError(
+          'Sesi login sudah terlalu lama. Silakan keluar lalu login kembali sebelum mengubah password.',
+        );
+      } else if (code === 'auth/weak-password') {
+        setTeacherPwdError('Password terlalu lemah (minimal 6 karakter).');
+      } else {
+        setTeacherPwdError('Gagal menyimpan password login wali kelas.');
+      }
+    } finally {
+      setSavingTeacherPwd(false);
     }
   }
 
@@ -1145,7 +1763,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
           >
             {(
               [
-                ['grades', 'Input Nilai'],
+                ['grades', 'Nilai ASAS'],
                 ['attendance', 'Absensi Harian'],
                 ['schedule', 'Jadwal & Catatan'],
                 ['messages', 'Pesan Orang Tua'],
@@ -1181,7 +1799,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
         <div className="md:hidden border-t border-slate-100 px-4 py-2 flex items-center gap-2 overflow-x-auto">
           {(
             [
-              ['grades', 'Input Nilai'],
+              ['grades', 'Nilai ASAS'],
               ['attendance', 'Absensi'],
               ['schedule', 'Jadwal & Catatan'],
               ['messages', 'Pesan'],
@@ -1216,7 +1834,6 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
               value={selectedNis}
               onChange={(e) => {
                 setSelectedNis(e.target.value);
-                setEditingGradeId(null);
                 setConfirmDeleteNis(null);
               }}
               className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
@@ -1231,14 +1848,78 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
               Kapasitas: {data.students.length} / {data.maxStudentsPerClass || 35} Siswa
             </span>
             {currentStudent && (
-              <span className="text-xs text-slate-500">
-                · Wali: {currentStudent.parentName} · Lahir{' '}
-                <span className="font-mono tabular-nums">{currentStudent.birthDate}</span>
+              <span className="text-xs text-slate-500 inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  · Wali Kelas:{' '}
+                  <strong className="font-medium text-slate-800">
+                    {currentStudent.homeroomTeacher}
+                  </strong>{' '}
+                  · Orang Tua: {currentStudent.parentName} · Lahir{' '}
+                  <span className="font-mono tabular-nums">{currentStudent.birthDate}</span>
+                </span>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-slate-700">
+                  <span>Kode Unik:</span>
+                  <strong className="font-mono tracking-wider text-slate-900">
+                    {currentStudent.accessCode || 'Membuat...'}
+                  </strong>
+                  {currentStudent.accessCode && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyParentLoginInfo(currentStudent)}
+                      title="Salin NIS dan kode unik untuk dibagikan ke orang tua"
+                      className="text-blue-700 hover:text-blue-800 inline-flex items-center gap-1 font-medium"
+                    >
+                      {copiedLoginNis === currentStudent.nis ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-700" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                </span>
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setLatestInfoDraft(data.schoolSettings.latestInfo);
+                setLatestInfoLabelDraft(
+                  data.schoolSettings.latestInfoLabel || DEFAULT_LATEST_INFO_LABEL,
+                );
+                setLatestInfoActiveDraft(data.schoolSettings.latestInfoActive);
+                setLatestInfoSpeedDraft(
+                  data.schoolSettings.latestInfoSpeed || DEFAULT_LATEST_INFO_SPEED,
+                );
+                setLatestInfoPauseOnHoverDraft(
+                  typeof data.schoolSettings.latestInfoPauseOnHover === 'boolean'
+                    ? data.schoolSettings.latestInfoPauseOnHover
+                    : DEFAULT_LATEST_INFO_PAUSE_ON_HOVER,
+                );
+                setShowLatestInfoModal(true);
+              }}
+              className="px-3 py-1.5 text-xs font-semibold text-slate-950 bg-amber-300 hover:bg-amber-400 border border-amber-400 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Megaphone className="w-3.5 h-3.5 text-red-700" />
+              <span>Info Terbaru</span>
+            </button>
+
+            {data.students.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAccessCodesModal(true)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-slate-600" />
+                <span>Kelola Kode Login</span>
+              </button>
+            )}
+
             {currentStudent && data.students.length > 1 && (
               confirmDeleteNis === currentStudent.nis ? (
                 <div className="inline-flex items-center gap-1.5">
@@ -1272,7 +1953,17 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
             <button
               type="button"
               disabled={data.students.length >= (data.maxStudentsPerClass || 35)}
-              onClick={() => setShowAddStudent(true)}
+              onClick={openStudentImportModal}
+              className="px-3 py-1.5 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Input Siswa (Template)</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={data.students.length >= (data.maxStudentsPerClass || 35)}
+              onClick={openAddStudentModal}
               className="px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <UserPlus className="w-3.5 h-3.5" />
@@ -1331,7 +2022,15 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setShowAddStudent(true)}
+                onClick={openStudentImportModal}
+                className="px-4 py-2.5 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors inline-flex items-center gap-1.5"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Import Siswa dari Template</span>
+              </button>
+              <button
+                type="button"
+                onClick={openAddStudentModal}
                 className="px-4 py-2.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-1.5"
               >
                 <UserPlus className="w-3.5 h-3.5" />
@@ -1341,158 +2040,108 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
           </section>
         )}
 
-        {/* TAB 1: LEARNING SCORES & RAPOR MANAGEMENT */}
+        {/* TAB 1: INPUT & PUBLIKASI HASIL ASAS SEMESTER GANJIL */}
         {activeTab === 'grades' && currentStudent && (
           <div className="space-y-5">
             <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
               <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-lg self-start gap-1">
                 <button
                   type="button"
-                  onClick={() => setGradeMode('learning-bulk')}
+                  onClick={() => setGradeMode('asas-bulk')}
                   className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    gradeMode === 'learning-bulk'
+                    gradeMode === 'asas-bulk'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Nilai Pembelajaran (Kelompok)
+                  Input ASAS per Mapel (Kelas)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setGradeMode('learning-single')}
+                  onClick={() => setGradeMode('asas-student')}
                   className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    gradeMode === 'learning-single'
+                    gradeMode === 'asas-student'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Nilai Pembelajaran (Per Siswa)
+                  Input 10 Mapel ASAS (Per Siswa)
                 </button>
                 <button
                   type="button"
-                  onClick={() => setGradeMode('rapor-publish')}
+                  onClick={() => setGradeMode('asas-publish')}
                   className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    gradeMode === 'rapor-publish'
+                    gradeMode === 'asas-publish'
                       ? 'bg-white text-slate-900 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Rapor Nilai & Publikasi
+                  Publikasi Hasil ASAS
                 </button>
               </div>
               <span className="text-xs text-slate-500">
-                {gradeMode === 'learning-bulk'
-                  ? `Orang tua otomatis menerima maks. 10 nilai pembelajaran terbaru (${classStudents.length} siswa Kelas ${activeClassName}).`
-                  : gradeMode === 'learning-single'
-                  ? `Riwayat nilai pembelajaran ${currentStudent.name} (${studentLearningScores.length} catatan).`
-                  : `Rapor terbit ke orang tua: ${publishedRaporCount} / ${classStudents.length} siswa Kelas ${activeClassName}.`}
+                {gradeMode === 'asas-bulk'
+                  ? `Pengisian nilai ASAS per mata pelajaran untuk ${classStudents.length} siswa Kelas ${activeClassName}.`
+                  : gradeMode === 'asas-student'
+                  ? `10 mata pelajaran ASAS Semester Ganjil milik ${currentStudent.name} (Terisi ${studentAsasSummary.filledCount}/10).`
+                  : `Hasil ASAS terbit ke orang tua: ${publishedRaporCount} / ${classStudents.length} siswa Kelas ${activeClassName}.`}
               </span>
             </div>
 
-            {gradeMode === 'learning-bulk' && (
+            {gradeMode === 'asas-bulk' && (
               <form
-                onSubmit={handleSaveBulkLearningScores}
+                onSubmit={handleSaveBulkAsas}
                 className="bg-white border border-slate-200 rounded-xl overflow-hidden"
               >
                 <div className="p-6 border-b border-slate-200 space-y-5">
                   <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
                     <div>
                       <h2 className="font-display text-base font-semibold text-slate-900">
-                        Input Nilai Pembelajaran Kelompok — Kelas {activeClassName}
+                        Input Nilai ASAS per Mata Pelajaran — Kelas {activeClassName}
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Nilai yang diinput langsung masuk ke menu Nilai orang tua (maksimal 10 nilai terbaru).
+                        Pilih salah satu dari 10 mata pelajaran ASAS Semester Ganjil lalu isi nilai siswa sekelas dalam satu layar.
                       </p>
                     </div>
                     <span className="text-xs font-mono tabular-nums text-slate-600">
-                      Terpilih: {selectedBulkLearningCount} / {classStudents.length} Siswa
+                      Terpilih: {selectedBulkAsasCount} / {classStudents.length} Siswa
                     </span>
                   </div>
 
-                  {/* Quick subject selection */}
+                  {/* Quick 10 ASAS subject selector */}
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {SD_GRADE_6_SUBJECTS.map((subj) => (
+                    {ASAS_SUBJECTS.map((subj) => (
                       <button
-                        key={subj}
+                        key={subj.code}
                         type="button"
-                        onClick={() => setLearningBulkSubject(subj)}
-                        className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap ${
-                          learningBulkSubject.trim().toLowerCase() === subj.toLowerCase()
+                        onClick={() => setBulkAsasSubject(subj.code)}
+                        className={`px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                          bulkAsasSubject === subj.code
                             ? 'bg-slate-900 text-white border-slate-900'
                             : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
-                        {subj}
+                        {subj.code}
                       </button>
                     ))}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Mata Pelajaran
-                      </label>
-                      <input
-                        type="text"
-                        list="sd6-learning-subjects-list"
-                        required
-                        value={learningBulkSubject}
-                        onChange={(e) => setLearningBulkSubject(e.target.value)}
-                        placeholder="Pilih atau ketik mapel"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
-                      <datalist id="sd6-learning-subjects-list">
-                        {SD_GRADE_6_SUBJECTS.map((subj) => (
-                          <option key={subj} value={subj} />
-                        ))}
-                      </datalist>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Jenis Penilaian
+                        Mata Pelajaran ASAS
                       </label>
                       <select
-                        value={learningBulkType}
-                        onChange={(e) =>
-                          setLearningBulkType(e.target.value as LearningScoreType)
-                        }
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        value={bulkAsasSubject}
+                        onChange={(e) => setBulkAsasSubject(e.target.value as AsasSubjectCode)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
                       >
-                        {LEARNING_SCORE_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
+                        {ASAS_SUBJECTS.map((subj) => (
+                          <option key={subj.code} value={subj.code}>
+                            {subj.code} — {subj.fullName}
                           </option>
                         ))}
                       </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Judul / Materi Pembelajaran
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={160}
-                        value={learningBulkTitle}
-                        onChange={(e) => setLearningBulkTitle(e.target.value)}
-                        placeholder="Contoh: Latihan Operasi Pecahan"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Tanggal Pembelajaran
-                      </label>
-                      <input
-                        type="date"
-                        required
-                        value={learningBulkDate}
-                        onChange={(e) => setLearningBulkDate(e.target.value)}
-                        className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                      />
                     </div>
 
                     <div>
@@ -1502,53 +2151,239 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                       <input
                         type="text"
                         required
-                        value={learningBulkTeacher}
-                        onChange={(e) => setLearningBulkTeacher(e.target.value)}
+                        value={bulkAsasTeacher}
+                        onChange={(e) => setBulkAsasTeacher(e.target.value)}
                         className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
 
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
-                        KKM
+                        KKM ({bulkAsasSubject})
                       </label>
                       <input
                         type="number"
                         min={0}
                         max={100}
                         required
-                        value={learningBulkKkm}
-                        onChange={(e) => setLearningBulkKkm(Number(e.target.value))}
+                        value={bulkAsasKkm}
+                        onChange={(e) => {
+                          const nextVal = Math.max(
+                            0,
+                            Math.min(100, Number(e.target.value)),
+                          );
+                          setKkmBySubject((prev) => ({
+                            ...prev,
+                            [bulkAsasSubject]: nextVal,
+                          }));
+                        }}
                         className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
+                      />
+                      <p className="mt-1 text-[11px] text-slate-500">
+                        Default: Matematika &amp; B. Jawa 70, mapel lain 75.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Catatan Capaian Default
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={600}
+                        value={bulkAsasDefaultDesc}
+                        onChange={(e) => setBulkAsasDefaultDesc(e.target.value)}
+                        placeholder="Dipakai jika catatan baris dikosongkan"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                       />
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Catatan Default (Opsional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={400}
-                      value={learningBulkDefaultNote}
-                      onChange={(e) => setLearningBulkDefaultNote(e.target.value)}
-                      placeholder="Dipakai jika kolom catatan tiap siswa dikosongkan"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                    />
+                  {/* Template Download & Auto-Fill Upload Menu (Target Element) */}
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setBulkTemplateDragOver(true);
+                    }}
+                    onDragLeave={() => setBulkTemplateDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setBulkTemplateDragOver(false);
+                      const droppedFile = e.dataTransfer.files?.[0];
+                      if (droppedFile) {
+                        void processBulkTemplateFile(droppedFile);
+                      }
+                    }}
+                    className={`p-4 rounded-lg border transition-colors space-y-3 ${
+                      bulkTemplateDragOver
+                        ? 'bg-blue-50/70 border-blue-400 border-dashed'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <FileSpreadsheet className="w-4 h-4 text-blue-700 mt-0.5 shrink-0" />
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">
+                            Input Nilai Siswa via Template (Otomatis Terisi saat Upload)
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            Unduh template yang sudah berisi daftar siswa Kelas {activeClassName}, isi nilai di Excel/Sheets, lalu upload file (.xlsx / .xls / .csv) atau seret ke area ini.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadAsasSubjectTemplate({
+                              subject: bulkAsasSubject,
+                              className: activeClassName,
+                              students: classStudents,
+                              grades: data.grades,
+                              format: 'xlsx',
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Template {bulkAsasSubject} (.xlsx)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadAsasSubjectTemplate({
+                              subject: bulkAsasSubject,
+                              className: activeClassName,
+                              students: classStudents,
+                              grades: data.grades,
+                              format: 'csv',
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Template (.csv)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadAsasClassMatrixTemplate({
+                              className: activeClassName,
+                              students: classStudents,
+                              grades: data.grades,
+                              format: 'xlsx',
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Template 10 Mapel (.xlsx)</span>
+                        </button>
+
+                        <input
+                          ref={bulkUploadInputRef}
+                          type="file"
+                          accept=".xlsx,.xls,.csv"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (file) {
+                              void processBulkTemplateFile(file);
+                            }
+                          }}
+                        />
+
+                        <button
+                          type="button"
+                          disabled={uploadingTemplate}
+                          onClick={() => bulkUploadInputRef.current?.click()}
+                          className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>
+                            {uploadingTemplate ? 'Membaca File...' : 'Upload File Nilai'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {uploadedClassScores && (
+                      <div className="pt-2.5 border-t border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 text-xs">
+                        <div className="space-y-0.5 text-slate-700">
+                          <div>
+                            <span className="font-semibold text-emerald-700">
+                              Terisi otomatis dari {uploadedClassScores.fileName}:
+                            </span>{' '}
+                            <span className="font-mono tabular-nums">
+                              {uploadedClassScores.matchedCount}
+                            </span>{' '}
+                            siswa ·{' '}
+                            <span className="font-mono tabular-nums">
+                              {uploadedClassScores.detectedSubjects.length}
+                            </span>{' '}
+                            mapel ({uploadedClassScores.detectedSubjects.join(', ')})
+                          </div>
+                          {uploadedClassScores.unmatchedNames.length > 0 && (
+                            <div className="text-[11px] text-amber-700">
+                              Tidak ditemukan di kelas:{' '}
+                              {uploadedClassScores.unmatchedNames.slice(0, 5).join(', ')}
+                              {uploadedClassScores.unmatchedNames.length > 5
+                                ? ` (+${uploadedClassScores.unmatchedNames.length - 5} lainnya)`
+                                : ''}
+                            </div>
+                          )}
+                          {uploadedClassScores.invalidValues.length > 0 && (
+                            <div className="text-[11px] text-amber-700">
+                              Nilai di luar 0–100 dilewati:{' '}
+                              {uploadedClassScores.invalidValues.slice(0, 4).join(', ')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {uploadedClassScores.kind === 'matrix' && (
+                            <button
+                              type="button"
+                              disabled={savingMatrixAsas}
+                              onClick={handleSaveUploadedMatrix}
+                              className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Save className="w-3.5 h-3.5" />
+                              <span>
+                                {savingMatrixAsas
+                                  ? 'Menyimpan Semua Mapel...'
+                                  : `Simpan Semua (${uploadedClassScores.detectedSubjects.length} Mapel)`}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setUploadedClassScores(null)}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap"
+                          >
+                            Reset Upload
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
-                  {/* Quick group score applicator */}
-                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  {/* Quick group score applicator + selection */}
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-medium text-slate-700">Isi Cepat Nilai:</span>
+                      <span className="font-medium text-slate-700">Isi Cepat Nilai ASAS:</span>
                       <input
                         type="number"
                         min={0}
                         max={100}
-                        value={learningQuickScore}
+                        value={bulkAsasQuickScore}
                         onChange={(e) =>
-                          setLearningQuickScore(
+                          setBulkAsasQuickScore(
                             Math.max(0, Math.min(100, Number(e.target.value))),
                           )
                         }
@@ -1557,14 +2392,14 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                       <button
                         type="button"
                         onClick={() => {
-                          setLearningBulkRows((prev) => {
+                          setBulkAsasRows((prev) => {
                             const next = { ...prev };
                             for (const s of classStudents) {
                               const row = next[s.nis];
                               if (row?.selected) {
                                 next[s.nis] = {
                                   ...row,
-                                  score: learningQuickScore,
+                                  score: bulkAsasQuickScore,
                                 };
                               }
                             }
@@ -1577,11 +2412,11 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                       </button>
                     </div>
 
-                    <div className="flex items-center gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
                       <button
                         type="button"
                         onClick={() =>
-                          setLearningBulkRows((prev) => {
+                          setBulkAsasRows((prev) => {
                             const next = { ...prev };
                             for (const s of classStudents) {
                               if (next[s.nis]) next[s.nis] = { ...next[s.nis], selected: true };
@@ -1596,8 +2431,31 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                       <span className="text-slate-300">·</span>
                       <button
                         type="button"
+                        onClick={() => {
+                          setBulkAsasRows((prev) => {
+                            const next = { ...prev };
+                            for (const s of classStudents) {
+                              const hasExisting = data.grades.some(
+                                (g) =>
+                                  g.nis === s.nis &&
+                                  normalizeAsasSubject(g.subject) === bulkAsasSubject,
+                              );
+                              if (next[s.nis]) {
+                                next[s.nis] = { ...next[s.nis], selected: !hasExisting };
+                              }
+                            }
+                            return next;
+                          });
+                        }}
+                        className="text-blue-700 hover:underline font-medium"
+                      >
+                        Pilih Belum Dinilai
+                      </button>
+                      <span className="text-slate-300">·</span>
+                      <button
+                        type="button"
                         onClick={() =>
-                          setLearningBulkRows((prev) => {
+                          setBulkAsasRows((prev) => {
                             const next = { ...prev };
                             for (const s of classStudents) {
                               if (next[s.nis]) next[s.nis] = { ...next[s.nis], selected: false };
@@ -1620,20 +2478,28 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                         <th className="py-2.5 px-4 w-10">Pilih</th>
                         <th className="py-2.5 px-3 w-12 font-mono">No</th>
                         <th className="py-2.5 px-3">Siswa</th>
-                        <th className="py-2.5 px-3 text-right font-mono w-28">Nilai</th>
+                        <th className="py-2.5 px-3 text-right font-mono w-28">Nilai ASAS</th>
+                        <th className="py-2.5 px-3 text-center font-mono">Predikat</th>
                         <th className="py-2.5 px-3 whitespace-nowrap">Ketuntasan</th>
-                        <th className="py-2.5 px-4">Catatan Pembelajaran</th>
+                        <th className="py-2.5 px-4">Catatan Capaian</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-xs">
                       {classStudents.map((s, idx) => {
-                        const row = learningBulkRows[s.nis] ?? {
+                        const row = bulkAsasRows[s.nis] ?? {
                           nis: s.nis,
                           selected: true,
                           score: 85,
-                          note: '',
+                          description: '',
                         };
-                        const passed = row.score >= learningBulkKkm;
+                        const pred = computeAsasPredicate(row.score, bulkAsasKkm);
+                        const passed = row.score >= bulkAsasKkm;
+                        const hasExisting = data.grades.some(
+                          (g) =>
+                            g.nis === s.nis &&
+                            normalizeAsasSubject(g.subject) === bulkAsasSubject,
+                        );
+
                         return (
                           <tr
                             key={s.nis}
@@ -1649,7 +2515,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                                 aria-label={`Pilih ${s.name}`}
                                 checked={row.selected}
                                 onChange={(e) =>
-                                  setLearningBulkRows((prev) => ({
+                                  setBulkAsasRows((prev) => ({
                                     ...prev,
                                     [s.nis]: { ...row, selected: e.target.checked },
                                   }))
@@ -1663,7 +2529,22 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                             <td className="py-2.5 px-3">
                               <div className="font-medium text-slate-900">{s.name}</div>
                               <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                                NIS {s.nis}
+                                NIS {s.nis} ·{' '}
+                                <span
+                                  className={
+                                    uploadedClassScores?.byNis[s.nis]?.[bulkAsasSubject]
+                                      ? 'text-blue-700 font-sans font-medium'
+                                      : hasExisting
+                                      ? 'text-emerald-700 font-sans'
+                                      : 'text-slate-400 font-sans'
+                                  }
+                                >
+                                  {uploadedClassScores?.byNis[s.nis]?.[bulkAsasSubject]
+                                    ? 'Terisi otomatis dari upload'
+                                    : hasExisting
+                                    ? 'Sudah ada nilai ASAS'
+                                    : 'Belum diinput'}
+                                </span>
                               </div>
                             </td>
                             <td className="py-2.5 px-3 text-right">
@@ -1675,7 +2556,7 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                                 disabled={!row.selected}
                                 value={row.score}
                                 onChange={(e) =>
-                                  setLearningBulkRows((prev) => ({
+                                  setBulkAsasRows((prev) => ({
                                     ...prev,
                                     [s.nis]: {
                                       ...row,
@@ -1688,6 +2569,9 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                                 }
                                 className="w-20 px-2.5 py-1.5 text-right font-mono tabular-nums border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
                               />
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono font-semibold text-slate-900">
+                              {pred}
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
                               <span
@@ -1703,16 +2587,16 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                             <td className="py-2.5 px-4 min-w-56">
                               <input
                                 type="text"
-                                maxLength={400}
+                                maxLength={600}
                                 disabled={!row.selected}
-                                value={row.note}
+                                value={row.description}
                                 onChange={(e) =>
-                                  setLearningBulkRows((prev) => ({
+                                  setBulkAsasRows((prev) => ({
                                     ...prev,
-                                    [s.nis]: { ...row, note: e.target.value },
+                                    [s.nis]: { ...row, description: e.target.value },
                                   }))
                                 }
-                                placeholder="Otomatis jika dikosongkan"
+                                placeholder="Otomatis pakai catatan default"
                                 className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
                               />
                             </td>
@@ -1724,1064 +2608,496 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                 </div>
 
                 <div className="p-5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                  <span className="text-xs text-slate-600">
-                    Nilai pembelajaran kelompok langsung tampil pada daftar 10 nilai terbaru orang tua dan mengirim notifikasi.
-                  </span>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={bulkAsasPublish}
+                      onChange={(e) => setBulkAsasPublish(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+                    />
+                    <span>Langsung tampilkan ke akun orang tua (Publish)</span>
+                  </label>
                   <button
                     type="submit"
-                    disabled={savingBulkLearning || selectedBulkLearningCount === 0}
+                    disabled={savingBulkAsas || selectedBulkAsasCount === 0}
                     className="px-5 py-2.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                   >
                     <Save className="w-4 h-4" />
                     <span>
-                      {savingBulkLearning
-                        ? 'Menyimpan Nilai...'
-                        : `Simpan Nilai Pembelajaran (${selectedBulkLearningCount} Siswa)`}
+                      {savingBulkAsas
+                        ? 'Menyimpan Nilai ASAS...'
+                        : `Simpan Nilai ASAS ${bulkAsasSubject} (${selectedBulkAsasCount} Siswa)`}
                     </span>
                   </button>
                 </div>
               </form>
             )}
 
-            {gradeMode === 'learning-single' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="p-5 border-b border-slate-200 flex items-center justify-between gap-3">
+            {gradeMode === 'asas-student' && (
+              <form
+                onSubmit={handleSaveStudentAllAsas}
+                className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+              >
+                <div className="p-6 border-b border-slate-200 space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
                     <div>
                       <h2 className="font-display text-base font-semibold text-slate-900">
-                        Riwayat Nilai Pembelajaran — {currentStudent.name}
+                        Input 10 Mata Pelajaran ASAS Semester Ganjil — {currentStudent.name}
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Hanya 10 nilai terbaru yang ditampilkan kepada orang tua
+                        Lengkapi seluruh 10 nilai hasil ASAS Semester Ganjil (PAI hingga BTQ) untuk siswa terpilih sekaligus.
                       </p>
                     </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-500">
-                      Total {studentLearningScores.length}
-                    </span>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                          <th className="py-2.5 px-4">Tanggal & Materi</th>
-                          <th className="py-2.5 px-3">Jenis</th>
-                          <th className="py-2.5 px-3 text-right font-mono">Nilai</th>
-                          <th className="py-2.5 px-3">Tampilan Ortu</th>
-                          <th className="py-2.5 px-3 text-right">Aksi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {studentLearningScores.length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="py-10 text-center text-slate-500">
-                              Belum ada nilai pembelajaran untuk siswa ini.
-                            </td>
-                          </tr>
-                        ) : (
-                          studentLearningScores.map((item, idx) => {
-                            const visibleToParent = idx < 10;
-                            return (
-                              <tr key={item.id} className="hover:bg-slate-50">
-                                <td className="py-3 px-4">
-                                  <div className="font-medium text-slate-900">
-                                    {item.subject} — {item.title}
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                                    {item.date} · {item.teacherName}
-                                  </div>
-                                </td>
-                                <td className="py-3 px-3 text-slate-700 whitespace-nowrap">
-                                  {item.assessmentType}
-                                </td>
-                                <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                  {item.score}{' '}
-                                  <span className="font-normal text-slate-400">
-                                    / {item.kkm}
-                                  </span>
-                                </td>
-                                <td className="py-3 px-3 whitespace-nowrap">
-                                  <span
-                                    className={
-                                      visibleToParent
-                                        ? 'text-emerald-700 font-medium'
-                                        : 'text-slate-400'
-                                    }
-                                  >
-                                    {visibleToParent ? 'Tampil (10 Terbaru)' : 'Arsip (>10)'}
-                                  </span>
-                                </td>
-                                <td className="py-3 px-3 text-right whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteLearningScore(item.id)}
-                                    className="text-red-600 hover:underline"
-                                  >
-                                    Hapus
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-                  <div className="pb-4 border-b border-slate-100">
-                    <h3 className="font-display text-base font-semibold text-slate-900">
-                      Input Nilai Pembelajaran Baru
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Untuk {currentStudent.name} (NIS {currentStudent.nis})
-                    </p>
-                  </div>
-
-                  <form onSubmit={handleSaveSingleLearningScore} className="mt-4 space-y-3.5">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Mata Pelajaran
-                      </label>
-                      <input
-                        type="text"
-                        list="sd6-single-learning-subjects"
-                        required
-                        value={learningSingleForm.subject}
-                        onChange={(e) =>
-                          setLearningSingleForm((p) => ({ ...p, subject: e.target.value }))
-                        }
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                      <datalist id="sd6-single-learning-subjects">
-                        {SD_GRADE_6_SUBJECTS.map((subj) => (
-                          <option key={subj} value={subj} />
-                        ))}
-                      </datalist>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Jenis Penilaian
-                        </label>
-                        <select
-                          value={learningSingleForm.assessmentType}
-                          onChange={(e) =>
-                            setLearningSingleForm((p) => ({
-                              ...p,
-                              assessmentType: e.target.value as LearningScoreType,
-                            }))
-                          }
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                        >
-                          {LEARNING_SCORE_TYPES.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Tanggal
-                        </label>
-                        <input
-                          type="date"
-                          required
-                          value={learningSingleForm.date}
-                          onChange={(e) =>
-                            setLearningSingleForm((p) => ({ ...p, date: e.target.value }))
-                          }
-                          className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Judul / Materi Pembelajaran
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={160}
-                        value={learningSingleForm.title}
-                        onChange={(e) =>
-                          setLearningSingleForm((p) => ({ ...p, title: e.target.value }))
-                        }
-                        placeholder="Contoh: Kuis Pemahaman Bacaan"
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Nilai
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          required
-                          value={learningSingleForm.score}
-                          onChange={(e) =>
-                            setLearningSingleForm((p) => ({
-                              ...p,
-                              score: Number(e.target.value),
-                            }))
-                          }
-                          className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          KKM
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={100}
-                          required
-                          value={learningSingleForm.kkm}
-                          onChange={(e) =>
-                            setLearningSingleForm((p) => ({
-                              ...p,
-                              kkm: Number(e.target.value),
-                            }))
-                          }
-                          className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-700 mb-1">
-                          Guru
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={learningSingleForm.teacherName}
-                          onChange={(e) =>
-                            setLearningSingleForm((p) => ({
-                              ...p,
-                              teacherName: e.target.value,
-                            }))
-                          }
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Catatan (Opsional)
-                      </label>
-                      <textarea
-                        rows={2}
-                        maxLength={400}
-                        value={learningSingleForm.note}
-                        onChange={(e) =>
-                          setLearningSingleForm((p) => ({ ...p, note: e.target.value }))
-                        }
-                        placeholder="Catatan perkembangan singkat..."
-                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={savingSingleLearning}
-                      className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center justify-center gap-2"
-                    >
-                      <Save className="w-4 h-4" />
-                      <span>
-                        {savingSingleLearning
-                          ? 'Menyimpan...'
-                          : 'Simpan Nilai & Kirim Notifikasi'}
+                    <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
+                      <span className="text-slate-600">
+                        Terisi: <strong className="text-slate-900">{studentAsasSummary.filledCount}/10</strong>
                       </span>
-                    </button>
-                  </form>
-                </section>
-              </div>
-            )}
+                      <span className="text-slate-600">
+                        Rata-Rata: <strong className="text-blue-700">{studentAsasSummary.avg}</strong>
+                      </span>
+                    </div>
+                  </div>
 
-            {gradeMode === 'rapor-publish' && (
-              <div className="space-y-6">
-                {/* Publish Control Panel */}
-                <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end">
                     <div>
-                      <h2 className="font-display text-base font-semibold text-slate-900">
-                        Publikasi Rapor Nilai Semester — Kelas {activeClassName}
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-1">
-                        Selama berstatus Draf, orang tua hanya dapat memantau 10 nilai pembelajaran. Rapor nilai dan fitur unduh PDF terbuka otomatis begitu Anda mempublikasikannya.
-                      </p>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Guru Pengampu / Wali Kelas
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={studentAsasTeacher}
+                        onChange={(e) => setStudentAsasTeacher(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-600">
+                        KKM per mapel: <strong>Matematika &amp; B. Jawa 70</strong>, mapel lain <strong>75</strong>
+                      </span>
                       <button
                         type="button"
-                        disabled={publishingBulkRapor || classStudents.length === 0}
-                        onClick={() => handleBulkRaporPublish(true)}
-                        className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                        onClick={() =>
+                          setStudentAsasRows((prev) => {
+                            const next = { ...prev };
+                            for (const def of ASAS_SUBJECTS) {
+                              next[def.code] = {
+                                ...next[def.code],
+                                kkm: def.defaultKkm,
+                              };
+                            }
+                            return next;
+                          })
+                        }
+                        className="px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md whitespace-nowrap"
                       >
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>Publish Rapor Semua Siswa</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={publishingBulkRapor || publishedRaporCount === 0}
-                        onClick={() => handleBulkRaporPublish(false)}
-                        className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <EyeOff className="w-3.5 h-3.5" />
-                        <span>Tarik Semua ke Draf</span>
+                        Reset KKM (70/75)
                       </button>
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                          <th className="py-2.5 px-4 w-12 font-mono">No</th>
-                          <th className="py-2.5 px-3">Siswa & NIS</th>
-                          <th className="py-2.5 px-3 text-right font-mono">Mapel Rapor</th>
-                          <th className="py-2.5 px-3">Status di Akun Orang Tua</th>
-                          <th className="py-2.5 px-4 text-right">Aksi Publikasi</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 text-xs">
-                        {classStudents.map((s, idx) => {
-                          const subjectCount = data.grades.filter((g) => g.nis === s.nis).length;
-                          const isBusy = publishingRaporNis === s.nis;
-                          return (
-                            <tr key={s.nis} className="hover:bg-slate-50/70">
-                              <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">
-                                {idx + 1}
-                              </td>
-                              <td className="py-2.5 px-3">
-                                <div className="font-medium text-slate-900">{s.name}</div>
-                                <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                                  NIS {s.nis}
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
-                                {subjectCount} mapel
-                              </td>
-                              <td className="py-2.5 px-3">
-                                {s.raporPublished ? (
-                                  <span className="text-emerald-700 font-medium">
-                                    Terbit ke Orang Tua
-                                    {s.raporPublishedAt && (
-                                      <span className="text-slate-500 font-normal font-mono tabular-nums">
-                                        {' '}
-                                        · {s.raporPublishedAt.slice(0, 10)}
-                                      </span>
-                                    )}
-                                  </span>
-                                ) : (
-                                  <span className="text-slate-500">
-                                    Draf (Belum Ditampilkan)
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    handleToggleStudentRaporPublish(s.nis, !s.raporPublished)
-                                  }
-                                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 ${
-                                    s.raporPublished
-                                      ? 'text-slate-700 bg-slate-100 hover:bg-slate-200'
-                                      : 'text-white bg-blue-700 hover:bg-blue-800'
-                                  }`}
-                                >
-                                  {s.raporPublished ? (
-                                    <>
-                                      <EyeOff className="w-3.5 h-3.5" />
-                                      <span>Tarik ke Draf</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Eye className="w-3.5 h-3.5" />
-                                      <span>Publish Rapor</span>
-                                    </>
-                                  )}
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                {/* Sub-toggle for Editing Official Rapor Grades */}
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2">
-                  <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg self-start">
-                    <button
-                      type="button"
-                      onClick={() => setRaporEditorMode('bulk')}
-                      className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                        raporEditorMode === 'bulk'
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Input Rapor Kelompok
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRaporEditorMode('single')}
-                      className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                        raporEditorMode === 'single'
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      Edit Rapor Per Siswa
-                    </button>
-                  </div>
-                  <span className="text-xs text-slate-500">
-                    {raporEditorMode === 'bulk'
-                      ? `Pengisian nilai akhir rapor per mata pelajaran untuk ${classStudents.length} siswa.`
-                      : `Daftar mapel rapor milik ${currentStudent.name} (${currentStudent.raporPublished ? 'Sudah Terbit' : 'Draf'}).`}
-                  </span>
-                </div>
-
-                {raporEditorMode === 'bulk' ? (
-                  <form
-                    onSubmit={handleSaveBulkGrades}
-                    className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+                  {/* Template Download & Auto-Fill Upload for Single Student */}
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setStudentTemplateDragOver(true);
+                    }}
+                    onDragLeave={() => setStudentTemplateDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setStudentTemplateDragOver(false);
+                      const droppedFile = e.dataTransfer.files?.[0];
+                      if (droppedFile) {
+                        void processStudentTemplateFile(droppedFile);
+                      }
+                    }}
+                    className={`p-4 rounded-lg border transition-colors space-y-2.5 ${
+                      studentTemplateDragOver
+                        ? 'bg-blue-50/70 border-blue-400 border-dashed'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
                   >
-                    <div className="p-6 border-b border-slate-200 space-y-5">
-                      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                    <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <FileSpreadsheet className="w-4 h-4 text-blue-700 mt-0.5 shrink-0" />
                         <div>
-                          <h2 className="font-display text-base font-semibold text-slate-900">
-                            Input Nilai Rapor Secara Kelompok — Kelas {activeClassName}
-                          </h2>
-                          <p className="text-xs text-slate-500 mt-0.5">
-                            Isi mata pelajaran, pilih siswa dalam kelompok atau seluruh kelas, lalu simpan ke draf rapor.
+                          <div className="text-xs font-semibold text-slate-900">
+                            Template & Upload Nilai Siswa ({currentStudent.name})
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            Unduh template 10 mapel siswa ini atau file matriks kelas, isi nilainya, lalu upload untuk mengisi ke-10 baris nilai secara otomatis.
                           </p>
                         </div>
-                        <span className="text-xs font-mono tabular-nums text-slate-600">
-                          Terpilih: {selectedBulkGradeCount} / {classStudents.length} Siswa
-                        </span>
                       </div>
 
-                      {/* Quick subject selection */}
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {SD_GRADE_6_SUBJECTS.map((subj) => (
-                          <button
-                            key={subj}
-                            type="button"
-                            onClick={() => setBulkGradeSubject(subj)}
-                            className={`px-2.5 py-1 text-xs rounded-md border transition-colors whitespace-nowrap ${
-                              bulkGradeSubject.trim().toLowerCase() === subj.toLowerCase()
-                                ? 'bg-slate-900 text-white border-slate-900'
-                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                            }`}
-                          >
-                            {subj}
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Mata Pelajaran
-                          </label>
-                          <input
-                            type="text"
-                            list="sd6-subjects-list"
-                            required
-                            value={bulkGradeSubject}
-                            onChange={(e) => setBulkGradeSubject(e.target.value)}
-                            placeholder="Pilih atau ketik mapel"
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                          />
-                          <datalist id="sd6-subjects-list">
-                            {SD_GRADE_6_SUBJECTS.map((subj) => (
-                              <option key={subj} value={subj} />
-                            ))}
-                          </datalist>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Guru Pengampu
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={bulkGradeTeacher}
-                            onChange={(e) => setBulkGradeTeacher(e.target.value)}
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            KKM
-                          </label>
-                          <input
-                            type="number"
-                            min={0}
-                            max={100}
-                            required
-                            value={bulkGradeKkm}
-                            onChange={(e) => setBulkGradeKkm(Number(e.target.value))}
-                            className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Deskripsi Capaian Default
-                          </label>
-                          <input
-                            type="text"
-                            maxLength={600}
-                            value={bulkGradeDefaultDesc}
-                            onChange={(e) => setBulkGradeDefaultDesc(e.target.value)}
-                            placeholder="Dipakai jika deskripsi baris dikosongkan"
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Quick group score applicator */}
-                      <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="font-medium text-slate-700 mr-1">
-                            Isi Cepat Kelompok:
-                          </span>
-                          {(
-                            [
-                              ['tugas', 'Tugas'],
-                              ['uh', 'UH'],
-                              ['uts', 'UTS'],
-                              ['uas', 'UAS'],
-                            ] as const
-                          ).map(([field, label]) => (
-                            <label
-                              key={field}
-                              className="inline-flex items-center gap-1.5 text-slate-600"
-                            >
-                              <span>{label}</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={bulkQuickScores[field]}
-                                onChange={(e) =>
-                                  setBulkQuickScores((p) => ({
-                                    ...p,
-                                    [field]: Math.max(0, Math.min(100, Number(e.target.value))),
-                                  }))
-                                }
-                                className="w-16 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md"
-                              />
-                            </label>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setBulkGradeRows((prev) => {
-                                const next = { ...prev };
-                                for (const s of classStudents) {
-                                  const row = next[s.nis];
-                                  if (row?.selected) {
-                                    next[s.nis] = {
-                                      ...row,
-                                      tugas: bulkQuickScores.tugas,
-                                      uh: bulkQuickScores.uh,
-                                      uts: bulkQuickScores.uts,
-                                      uas: bulkQuickScores.uas,
-                                      description:
-                                        row.description.trim() || bulkGradeDefaultDesc.trim(),
-                                    };
-                                  }
-                                }
-                                return next;
-                              });
-                            }}
-                            className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-md whitespace-nowrap"
-                          >
-                            Terapkan ke Siswa Terpilih
-                          </button>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBulkGradeRows((prev) => {
-                                const next = { ...prev };
-                                for (const s of classStudents) {
-                                  if (next[s.nis]) next[s.nis] = { ...next[s.nis], selected: true };
-                                }
-                                return next;
-                              })
-                            }
-                            className="text-blue-700 hover:underline font-medium"
-                          >
-                            Pilih Semua
-                          </button>
-                          <span className="text-slate-300">·</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const cleanSubj = bulkGradeSubject.trim().toLowerCase();
-                              setBulkGradeRows((prev) => {
-                                const next = { ...prev };
-                                for (const s of classStudents) {
-                                  const hasExisting = data.grades.some(
-                                    (g) =>
-                                      g.nis === s.nis &&
-                                      g.subject.toLowerCase() === cleanSubj,
-                                  );
-                                  if (next[s.nis]) {
-                                    next[s.nis] = { ...next[s.nis], selected: !hasExisting };
-                                  }
-                                }
-                                return next;
-                              });
-                            }}
-                            className="text-blue-700 hover:underline font-medium"
-                          >
-                            Pilih Belum Dinilai
-                          </button>
-                          <span className="text-slate-300">·</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setBulkGradeRows((prev) => {
-                                const next = { ...prev };
-                                for (const s of classStudents) {
-                                  if (next[s.nis]) next[s.nis] = { ...next[s.nis], selected: false };
-                                }
-                                return next;
-                              })
-                            }
-                            className="text-slate-600 hover:underline"
-                          >
-                            Kosongkan Pilihan
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                            <th className="py-2.5 px-4 w-10">Pilih</th>
-                            <th className="py-2.5 px-3 w-12 font-mono">No</th>
-                            <th className="py-2.5 px-3">Siswa</th>
-                            <th className="py-2.5 px-2 text-right font-mono w-20">Tugas</th>
-                            <th className="py-2.5 px-2 text-right font-mono w-20">UH</th>
-                            <th className="py-2.5 px-2 text-right font-mono w-20">UTS</th>
-                            <th className="py-2.5 px-2 text-right font-mono w-20">UAS</th>
-                            <th className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
-                              Akhir
-                            </th>
-                            <th className="py-2.5 px-4">Deskripsi Capaian</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 text-xs">
-                          {classStudents.map((s, idx) => {
-                            const row = bulkGradeRows[s.nis] ?? {
-                              nis: s.nis,
-                              selected: true,
-                              tugas: 85,
-                              uh: 85,
-                              uts: 85,
-                              uas: 85,
-                              description: '',
-                            };
-                            const finalVal = Math.round(
-                              row.tugas * 0.2 + row.uh * 0.25 + row.uts * 0.25 + row.uas * 0.3,
-                            );
-                            const predVal =
-                              finalVal >= 90
-                                ? 'A'
-                                : finalVal >= 80
-                                ? 'B'
-                                : finalVal >= 75
-                                ? 'C'
-                                : 'D';
-                            const hasExisting = data.grades.some(
-                              (g) =>
-                                g.nis === s.nis &&
-                                g.subject.toLowerCase() === bulkGradeSubject.trim().toLowerCase(),
-                            );
-
-                            return (
-                              <tr
-                                key={s.nis}
-                                className={
-                                  row.selected
-                                    ? 'bg-white hover:bg-slate-50'
-                                    : 'bg-slate-50/50 opacity-65'
-                                }
-                              >
-                                <td className="py-2.5 px-4">
-                                  <input
-                                    type="checkbox"
-                                    aria-label={`Pilih ${s.name}`}
-                                    checked={row.selected}
-                                    onChange={(e) =>
-                                      setBulkGradeRows((prev) => ({
-                                        ...prev,
-                                        [s.nis]: { ...row, selected: e.target.checked },
-                                      }))
-                                    }
-                                    className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
-                                  />
-                                </td>
-                                <td className="py-2.5 px-3 font-mono tabular-nums text-slate-500">
-                                  {idx + 1}
-                                </td>
-                                <td className="py-2.5 px-3">
-                                  <div className="font-medium text-slate-900">{s.name}</div>
-                                  <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                                    NIS {s.nis} ·{' '}
-                                    <span
-                                      className={
-                                        hasExisting
-                                          ? 'text-emerald-700 font-sans'
-                                          : 'text-slate-400 font-sans'
-                                      }
-                                    >
-                                      {hasExisting ? 'Sudah ada nilai (perbarui)' : 'Nilai baru'}
-                                    </span>
-                                  </div>
-                                </td>
-                                {(['tugas', 'uh', 'uts', 'uas'] as const).map((field) => (
-                                  <td key={field} className="py-2.5 px-2 text-right">
-                                    <input
-                                      type="number"
-                                      min={0}
-                                      max={100}
-                                      required={row.selected}
-                                      disabled={!row.selected}
-                                      value={row[field]}
-                                      onChange={(e) =>
-                                        setBulkGradeRows((prev) => ({
-                                          ...prev,
-                                          [s.nis]: {
-                                            ...row,
-                                            [field]: Math.max(
-                                              0,
-                                              Math.min(100, Number(e.target.value)),
-                                            ),
-                                          },
-                                        }))
-                                      }
-                                      className="w-16 px-2 py-1.5 text-right font-mono tabular-nums border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
-                                    />
-                                  </td>
-                                ))}
-                                <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                                  <div className="font-semibold text-slate-900">
-                                    {finalVal} ({predVal})
-                                  </div>
-                                  <div
-                                    className={`text-[11px] font-sans ${
-                                      finalVal >= bulkGradeKkm ? 'text-emerald-700' : 'text-amber-700'
-                                    }`}
-                                  >
-                                    {finalVal >= bulkGradeKkm ? 'Tuntas' : '< KKM'}
-                                  </div>
-                                </td>
-                                <td className="py-2.5 px-4 min-w-52">
-                                  <input
-                                    type="text"
-                                    maxLength={600}
-                                    disabled={!row.selected}
-                                    value={row.description}
-                                    onChange={(e) =>
-                                      setBulkGradeRows((prev) => ({
-                                        ...prev,
-                                        [s.nis]: { ...row, description: e.target.value },
-                                      }))
-                                    }
-                                    placeholder="Otomatis pakai deskripsi default"
-                                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white disabled:bg-slate-100"
-                                  />
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <div className="p-5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                      <span className="text-xs text-slate-600">
-                        Nilai rapor disimpan per siswa; orang tua baru melihatnya setelah tombol Publish Rapor diaktifkan.
-                      </span>
-                      <button
-                        type="submit"
-                        disabled={savingBulkGrades || selectedBulkGradeCount === 0}
-                        className="px-5 py-2.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-                      >
-                        <Save className="w-4 h-4" />
-                        <span>
-                          {savingBulkGrades
-                            ? 'Menyimpan Rapor...'
-                            : `Simpan Nilai Rapor (${selectedBulkGradeCount} Siswa)`}
-                        </span>
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                    <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-                      <div className="p-5 border-b border-slate-200">
-                        <h2 className="font-display text-base font-semibold text-slate-900">
-                          Daftar Mapel Rapor — {currentStudent.name}
-                        </h2>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Klik Edit pada baris mata pelajaran untuk memperbarui nilai rapor
-                        </p>
-                      </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                              <th className="py-2.5 px-4">Mata Pelajaran</th>
-                              <th className="py-2.5 px-2 text-right font-mono">Tgs</th>
-                              <th className="py-2.5 px-2 text-right font-mono">UH</th>
-                              <th className="py-2.5 px-2 text-right font-mono">UTS</th>
-                              <th className="py-2.5 px-2 text-right font-mono">UAS</th>
-                              <th className="py-2.5 px-2 text-right font-mono">Akhir</th>
-                              <th className="py-2.5 px-3 text-right">Aksi</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 text-xs">
-                            {studentGrades.length === 0 ? (
-                              <tr>
-                                <td colSpan={7} className="py-10 text-center text-slate-500">
-                                  Belum ada nilai rapor untuk siswa ini. Input nilai di formulir sebelah.
-                                </td>
-                              </tr>
-                            ) : (
-                              studentGrades.map((g) => (
-                                <tr key={g.id} className="hover:bg-slate-50">
-                                  <td className="py-3 px-4">
-                                    <div className="font-medium text-slate-900">{g.subject}</div>
-                                    <div className="text-slate-500">{g.teacherName}</div>
-                                  </td>
-                                  <td className="py-3 px-2 text-right font-mono tabular-nums">
-                                    {g.tugas}
-                                  </td>
-                                  <td className="py-3 px-2 text-right font-mono tabular-nums">
-                                    {g.uh}
-                                  </td>
-                                  <td className="py-3 px-2 text-right font-mono tabular-nums">
-                                    {g.uts}
-                                  </td>
-                                  <td className="py-3 px-2 text-right font-mono tabular-nums">
-                                    {g.uas}
-                                  </td>
-                                  <td className="py-3 px-2 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                    {g.finalScore} ({g.predicate})
-                                  </td>
-                                  <td className="py-3 px-3 text-right space-x-2 whitespace-nowrap">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingGradeId(g.id);
-                                        setGradeForm({
-                                          subject: g.subject,
-                                          teacherName: g.teacherName,
-                                          kkm: g.kkm,
-                                          tugas: g.tugas,
-                                          uh: g.uh,
-                                          uts: g.uts,
-                                          uas: g.uas,
-                                          description: g.description,
-                                        });
-                                      }}
-                                      className="text-blue-700 hover:underline font-medium"
-                                    >
-                                      Edit
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteGrade(g.id)}
-                                      className="text-red-600 hover:underline"
-                                    >
-                                      Hapus
-                                    </button>
-                                  </td>
-                                </tr>
-                              ))
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </section>
-
-                    <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-                      <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-100">
-                        <h3 className="font-display text-base font-semibold text-slate-900">
-                          {editingGradeId ? 'Perbarui Nilai Rapor' : 'Input Nilai Rapor Baru'}
-                        </h3>
-                        {editingGradeId && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingGradeId(null);
-                              setGradeForm({
-                                subject: '',
-                                teacherName: 'Ibu Ratna Dewi, S.Pd.',
-                                kkm: 75,
-                                tugas: 85,
-                                uh: 85,
-                                uts: 85,
-                                uas: 85,
-                                description: '',
-                              });
-                            }}
-                            className="text-xs text-slate-500 hover:text-slate-800"
-                          >
-                            Batal Edit
-                          </button>
-                        )}
-                      </div>
-
-                      <form onSubmit={handleSaveGrade} className="mt-4 space-y-3.5">
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Mata Pelajaran
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={gradeForm.subject}
-                            onChange={(e) =>
-                              setGradeForm((p) => ({ ...p, subject: e.target.value }))
-                            }
-                            placeholder="Contoh: Matematika"
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                          />
-                        </div>
-
-                        <div className="grid grid-cols-2 gap-3">
-                          <div>
-                            <label className="block text-xs font-medium text-slate-700 mb-1">
-                              Guru Pengampu
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              value={gradeForm.teacherName}
-                              onChange={(e) =>
-                                setGradeForm((p) => ({ ...p, teacherName: e.target.value }))
-                              }
-                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-xs font-medium text-slate-700 mb-1">
-                              KKM
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              max={100}
-                              required
-                              value={gradeForm.kkm}
-                              onChange={(e) =>
-                                setGradeForm((p) => ({ ...p, kkm: Number(e.target.value) }))
-                              }
-                              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-4 gap-2.5">
-                          {(
-                            [
-                              ['tugas', 'Tugas'],
-                              ['uh', 'UH'],
-                              ['uts', 'UTS'],
-                              ['uas', 'UAS'],
-                            ] as const
-                          ).map(([field, label]) => (
-                            <div key={field}>
-                              <label className="block text-xs font-medium text-slate-700 mb-1">
-                                {label}
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                required
-                                value={gradeForm[field]}
-                                onChange={(e) =>
-                                  setGradeForm((p) => ({
-                                    ...p,
-                                    [field]: Number(e.target.value),
-                                  }))
-                                }
-                                className="w-full px-2.5 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg"
-                              />
-                            </div>
-                          ))}
-                        </div>
-
-                        <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
-                          <span className="text-slate-600">
-                            Pratinjau Nilai Akhir (20/25/25/30%):
-                          </span>
-                          <span className="font-mono tabular-nums font-semibold text-slate-900">
-                            {previewFinalScore} · Predikat {previewPredicate}
-                          </span>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-slate-700 mb-1">
-                            Deskripsi Capaian Kompetensi
-                          </label>
-                          <textarea
-                            rows={3}
-                            required
-                            value={gradeForm.description}
-                            onChange={(e) =>
-                              setGradeForm((p) => ({ ...p, description: e.target.value }))
-                            }
-                            placeholder="Contoh: Sangat menguasai materi pecahan dan aljabar..."
-                            className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                          />
-                        </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadStudentAsasTemplate({
+                              student: currentStudent,
+                              grades: studentGrades,
+                              kkmBySubject,
+                              format: 'xlsx',
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Template Siswa (.xlsx)</span>
+                        </button>
 
                         <button
-                          type="submit"
-                          className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors inline-flex items-center justify-center gap-2"
+                          type="button"
+                          onClick={() =>
+                            downloadStudentAsasTemplate({
+                              student: currentStudent,
+                              grades: studentGrades,
+                              kkmBySubject,
+                              format: 'csv',
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                         >
-                          <Save className="w-4 h-4" />
+                          <Download className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Template (.csv)</span>
+                        </button>
+
+                        <input
+                          ref={studentUploadInputRef}
+                          type="file"
+                          accept=".xlsx,.xls,.csv"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (file) {
+                              void processStudentTemplateFile(file);
+                            }
+                          }}
+                        />
+
+                        <button
+                          type="button"
+                          disabled={uploadingTemplate}
+                          onClick={() => studentUploadInputRef.current?.click()}
+                          className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
                           <span>
-                            {currentStudent.raporPublished
-                              ? 'Simpan & Perbarui Rapor Terbit'
-                              : 'Simpan ke Draf Rapor'}
+                            {uploadingTemplate ? 'Membaca File...' : 'Upload File Nilai'}
                           </span>
                         </button>
-                      </form>
-                    </section>
+                      </div>
+                    </div>
+
+                    {studentUploadNotice && (
+                      <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700">
+                        <div>
+                          <span className="font-semibold text-emerald-700">
+                            Terisi otomatis dari {studentUploadNotice.fileName}:
+                          </span>{' '}
+                          <span className="font-mono tabular-nums">
+                            {studentUploadNotice.filledCount}
+                          </span>{' '}
+                          mata pelajaran ASAS.
+                          {studentUploadNotice.invalidValues.length > 0 && (
+                            <span className="text-amber-700 ml-2">
+                              (Nilai tidak valid: {studentUploadNotice.invalidValues.join(', ')})
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setStudentUploadNotice(null)}
+                          className="text-[11px] text-slate-500 hover:underline"
+                        >
+                          Tutup info
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <th className="py-2.5 px-4 w-12 font-mono">No</th>
+                        <th className="py-2.5 px-3">Mata Pelajaran ASAS</th>
+                        <th className="py-2.5 px-3 text-right font-mono w-24">KKM</th>
+                        <th className="py-2.5 px-3 text-right font-mono w-28">Nilai ASAS</th>
+                        <th className="py-2.5 px-3 text-center font-mono">Predikat</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Ketuntasan</th>
+                        <th className="py-2.5 px-4">Catatan Capaian (Opsional)</th>
+                        <th className="py-2.5 px-3 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {ASAS_SUBJECTS.map((def, idx) => {
+                        const row = studentAsasRows[def.code] ?? {
+                          score: '',
+                          kkm: def.defaultKkm,
+                          description: '',
+                        };
+                        const existingGrade = studentGrades.find(
+                          (g) => normalizeAsasSubject(g.subject) === def.code,
+                        );
+                        const rowKkm = row.kkm ?? def.defaultKkm;
+                        const hasScore = row.score.trim() !== '';
+                        const numeric = hasScore ? Math.max(0, Math.min(100, Number(row.score))) : null;
+                        const pred =
+                          numeric !== null && !Number.isNaN(numeric)
+                            ? computeAsasPredicate(numeric, rowKkm)
+                            : '-';
+                        const passed = numeric !== null && !Number.isNaN(numeric) && numeric >= rowKkm;
+
+                        return (
+                          <tr key={def.code} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">
+                              {idx + 1}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-medium text-slate-900">{def.code}</div>
+                              <div className="text-[11px] text-slate-500">{def.fullName}</div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                aria-label={`KKM ${def.code}`}
+                                value={rowKkm}
+                                onChange={(e) => {
+                                  const nextKkm = Math.max(
+                                    0,
+                                    Math.min(100, Number(e.target.value)),
+                                  );
+                                  setStudentAsasRows((prev) => ({
+                                    ...prev,
+                                    [def.code]: { ...row, kkm: nextKkm },
+                                  }));
+                                }}
+                                className="w-20 px-2.5 py-1.5 text-right font-mono tabular-nums border border-slate-300 rounded-md bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                placeholder="0–100"
+                                value={row.score}
+                                onChange={(e) =>
+                                  setStudentAsasRows((prev) => ({
+                                    ...prev,
+                                    [def.code]: { ...row, score: e.target.value },
+                                  }))
+                                }
+                                className="w-24 px-2.5 py-1.5 text-right font-mono tabular-nums border border-slate-300 rounded-md bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-mono font-semibold text-slate-900">
+                              {pred}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              {numeric === null || Number.isNaN(numeric) ? (
+                                <span className="text-slate-400">Kosong</span>
+                              ) : passed ? (
+                                <span className="text-emerald-700 font-medium">Tuntas</span>
+                              ) : (
+                                <span className="text-amber-700 font-medium">Perlu Bimbingan</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 min-w-56">
+                              <input
+                                type="text"
+                                maxLength={600}
+                                value={row.description}
+                                onChange={(e) =>
+                                  setStudentAsasRows((prev) => ({
+                                    ...prev,
+                                    [def.code]: { ...row, description: e.target.value },
+                                  }))
+                                }
+                                placeholder={`Catatan capaian ${def.code}...`}
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white"
+                              />
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              {existingGrade ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteGrade(existingGrade.id)}
+                                  className="text-red-600 hover:underline"
+                                >
+                                  Hapus
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="p-5 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={studentAsasPublish}
+                      onChange={(e) => setStudentAsasPublish(e.target.checked)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+                    />
+                    <span>Langsung tampilkan ke akun orang tua (Publish)</span>
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={savingStudentAsas || studentAsasSummary.filledCount === 0}
+                    className="px-5 py-2.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>
+                      {savingStudentAsas
+                        ? 'Menyimpan Nilai ASAS...'
+                        : `Simpan ${studentAsasSummary.filledCount} Nilai ASAS (${currentStudent.name})`}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {gradeMode === 'asas-publish' && (
+              <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="p-6 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Publikasi Hasil ASAS Semester Ganjil — Kelas {activeClassName}
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Hasil nilai ASAS (10 mata pelajaran) dan unduh PDF hanya dapat dilihat orang tua setelah statusnya diubah menjadi Terbit.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={publishingBulkRapor || classStudents.length === 0}
+                      onClick={() => handleBulkRaporPublish(true)}
+                      className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Publish Semua Siswa</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={publishingBulkRapor || publishedRaporCount === 0}
+                      onClick={() => handleBulkRaporPublish(false)}
+                      className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                      <span>Tarik Semua ke Draf</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                        <th className="py-2.5 px-4 w-12 font-mono">No</th>
+                        <th className="py-2.5 px-3">Siswa & NIS</th>
+                        <th className="py-2.5 px-3 text-right font-mono">Mapel ASAS Terisi</th>
+                        <th className="py-2.5 px-3 text-right font-mono">Rata-Rata ASAS</th>
+                        <th className="py-2.5 px-3">Status di Akun Orang Tua</th>
+                        <th className="py-2.5 px-4 text-right">Aksi Publikasi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {classStudents.map((s, idx) => {
+                        const sGrades = data.grades.filter((g) => g.nis === s.nis);
+                        const sSlots = mapGradesToAsasSlots(sGrades);
+                        const filled = sSlots
+                          .map((sl) => sl.grade)
+                          .filter((g): g is SubjectGrade => g !== null);
+                        const avg =
+                          filled.length > 0
+                            ? (
+                                filled.reduce((sum, g) => sum + g.finalScore, 0) /
+                                filled.length
+                              ).toFixed(1)
+                            : '-';
+                        const isBusy = publishingRaporNis === s.nis;
+
+                        return (
+                          <tr key={s.nis} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">
+                              {idx + 1}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-medium text-slate-900">{s.name}</div>
+                              <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                                NIS {s.nis}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                              {filled.length} / {ASAS_SUBJECTS.length} mapel
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                              {avg}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              {s.raporPublished ? (
+                                <span className="text-emerald-700 font-medium">
+                                  Terbit ke Orang Tua
+                                  {s.raporPublishedAt && (
+                                    <span className="text-slate-500 font-normal font-mono tabular-nums">
+                                      {' '}
+                                      · {s.raporPublishedAt.slice(0, 10)}
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="text-slate-500">
+                                  Draf (Belum Ditampilkan)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  handleToggleStudentRaporPublish(s.nis, !s.raporPublished)
+                                }
+                                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 disabled:opacity-50 ${
+                                  s.raporPublished
+                                    ? 'text-slate-700 bg-slate-100 hover:bg-slate-200'
+                                    : 'text-white bg-blue-700 hover:bg-blue-800'
+                                }`}
+                              >
+                                {s.raporPublished ? (
+                                  <>
+                                    <EyeOff className="w-3.5 h-3.5" />
+                                    <span>Tarik ke Draf</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>Publish ASAS</span>
+                                  </>
+                                )}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
             )}
           </div>
         )}
@@ -3369,63 +3685,372 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
               <p className="text-xs text-slate-500">
                 Format yang didukung: PNG, JPG, atau WebP dengan ukuran maksimal 3 MB.
               </p>
-            </section>
 
-            <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-              <h2 className="font-display text-base font-semibold text-slate-900">
-                Identitas & Tahun Pelajaran
-              </h2>
-              <p className="text-xs text-slate-500 mt-1">
-                Nama sekolah dan tahun pelajaran tampil di Dashboard orang tua dan kop rapor PDF.
-              </p>
-
-              <form onSubmit={handleSaveSchoolSettings} className="mt-5 space-y-4">
-                <div>
-                  <label
-                    htmlFor="school-name-input"
-                    className="block text-xs font-medium text-slate-700 mb-1.5"
-                  >
-                    Nama Sekolah
-                  </label>
-                  <input
-                    id="school-name-input"
-                    type="text"
-                    required
-                    maxLength={120}
-                    value={schoolNameDraft}
-                    onChange={(e) => setSchoolNameDraft(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                  />
+              <div className="pt-5 border-t border-slate-200 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-slate-900">
+                      Info Terbaru (Running Teks)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                      Teks pengumuman penting ini berjalan dengan highlight mencolok di halaman depan dan portal orang tua.
+                    </p>
+                  </div>
+                  <Megaphone className="w-4 h-4 text-red-700 shrink-0 mt-1" />
                 </div>
 
-                <div>
-                  <label
-                    htmlFor="academic-year-input"
-                    className="block text-xs font-medium text-slate-700 mb-1.5"
+                <form onSubmit={handleSaveLatestInfo} className="space-y-4">
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900">
+                        Tampilkan Running Teks Penting
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        Nonaktifkan sementara jika belum ada pengumuman mendesak.
+                      </div>
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={latestInfoActiveDraft}
+                        onChange={(e) => setLatestInfoActiveDraft(e.target.checked)}
+                        className="rounded border-slate-300 text-blue-700"
+                      />
+                      <span>{latestInfoActiveDraft ? 'Aktif' : 'Nonaktif'}</span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-latest-info-label"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Label Highlight (Maks. 40 karakter)
+                    </label>
+                    <input
+                      id="settings-latest-info-label"
+                      type="text"
+                      maxLength={40}
+                      value={latestInfoLabelDraft}
+                      onChange={(e) => setLatestInfoLabelDraft(e.target.value.toUpperCase())}
+                      placeholder="INFO PENTING"
+                      className="w-full px-3.5 py-2 text-sm font-semibold uppercase tracking-wide border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {['INFO PENTING', 'PENGUMUMAN RESMI', 'SEGERA', 'PERHATIAN'].map(
+                        (preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setLatestInfoLabelDraft(preset)}
+                            className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
+                              latestInfoLabelDraft === preset
+                                ? 'bg-red-700 text-white border-red-700'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            {preset}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label
+                        htmlFor="settings-latest-info-text"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Isi Pengumuman / Info Terbaru
+                      </label>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {latestInfoDraft.length}/600
+                      </span>
+                    </div>
+                    <textarea
+                      id="settings-latest-info-text"
+                      rows={3}
+                      maxLength={600}
+                      value={latestInfoDraft}
+                      onChange={(e) => setLatestInfoDraft(e.target.value)}
+                      placeholder="Contoh: Pembagian rapor ASAS Semester Ganjil dilaksanakan Jumat, 19 Desember 2026 pukul 08.00 WIB."
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Tip: Tekan Enter untuk membuat beberapa poin pengumuman; otomatis dipisah tanda ◆ di running teks.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                      <div className="text-xs font-semibold text-slate-900">
+                        Kecepatan Teks Berjalan
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['lambat', 'Lambat'],
+                            ['sedang', 'Sedang'],
+                            ['cepat', 'Cepat'],
+                          ] as [RunningTextSpeed, string][]
+                        ).map(([opt, labelText]) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            onClick={() => setLatestInfoSpeedDraft(opt)}
+                            className={`px-2 py-1.5 text-xs font-semibold rounded-md border transition-colors ${
+                              latestInfoSpeedDraft === opt
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            {labelText}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900">
+                          Jeda Saat Hover / Sentuh
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Berhenti otomatis saat kursor atau jari di atas teks.
+                        </div>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={latestInfoPauseOnHoverDraft}
+                          onChange={(e) => setLatestInfoPauseOnHoverDraft(e.target.checked)}
+                          className="rounded border-slate-300 text-blue-700"
+                        />
+                        <span>{latestInfoPauseOnHoverDraft ? 'Aktif' : 'Nonaktif'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {latestInfoActiveDraft && latestInfoDraft.trim() && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-slate-600">
+                        Pratinjau Tampilan Running Teks:
+                      </div>
+                      <LatestInfoTicker
+                        label={latestInfoLabelDraft}
+                        text={latestInfoDraft}
+                        defaultSpeed={latestInfoSpeedDraft}
+                        pauseOnHover={latestInfoPauseOnHoverDraft}
+                        variant="banner"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <button
+                      type="submit"
+                      disabled={savingLatestInfo}
+                      className="px-4 py-2.5 text-xs font-medium text-white bg-red-700 hover:bg-red-800 disabled:opacity-60 rounded-lg transition-colors inline-flex items-center gap-2"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>
+                        {savingLatestInfo ? 'Menyimpan Info...' : 'Simpan Info Terbaru'}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </section>
+
+            <div className="lg:col-span-5 space-y-6">
+              <section className="bg-white border border-slate-200 rounded-xl p-6">
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Identitas, Wali Kelas & Tahun Pelajaran
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  Nama sekolah, nama guru / wali kelas, dan tahun pelajaran tampil di halaman login, portal orang tua, dan kop rapor PDF.
+                </p>
+
+                <form onSubmit={handleSaveSchoolSettings} className="mt-5 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="school-name-input"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Nama Sekolah
+                    </label>
+                    <input
+                      id="school-name-input"
+                      type="text"
+                      required
+                      maxLength={120}
+                      value={schoolNameDraft}
+                      onChange={(e) => setSchoolNameDraft(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="homeroom-teacher-input"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Nama Guru / Wali Kelas
+                    </label>
+                    <input
+                      id="homeroom-teacher-input"
+                      type="text"
+                      required
+                      maxLength={120}
+                      placeholder={DEFAULT_HOMEROOM_TEACHER}
+                      value={homeroomTeacherDraft}
+                      onChange={(e) => setHomeroomTeacherDraft(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Menyimpan di sini otomatis memperbarui nama wali kelas pada seluruh data siswa, rapor orang tua, dan PDF.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="academic-year-input"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Tahun Pelajaran
+                    </label>
+                    <input
+                      id="academic-year-input"
+                      type="text"
+                      required
+                      maxLength={32}
+                      placeholder="Contoh: 2026/2027"
+                      value={academicYearDraft}
+                      onChange={(e) => setAcademicYearDraft(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 px-4 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors inline-flex items-center justify-center gap-2"
                   >
-                    Tahun Pelajaran
-                  </label>
-                  <input
-                    id="academic-year-input"
-                    type="text"
-                    required
-                    maxLength={32}
-                    placeholder="Contoh: 2026/2027"
-                    value={academicYearDraft}
-                    onChange={(e) => setAcademicYearDraft(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
-                  />
+                    <Save className="w-4 h-4" />
+                    <span>Simpan Identitas & Wali Kelas</span>
+                  </button>
+                </form>
+              </section>
+
+              <section className="bg-white border border-slate-200 rounded-xl p-6">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-slate-900">
+                      Password Login Wali Kelas
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                      Atur atau ubah password untuk masuk memakai username{' '}
+                      <strong className="text-slate-800">{user.email ?? '-'}</strong> di halaman login Wali Kelas.
+                    </p>
+                  </div>
+                  <LockKeyhole className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
                 </div>
 
-                <button
-                  type="submit"
-                  className="w-full py-2.5 px-4 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors inline-flex items-center justify-center gap-2"
-                >
-                  <Save className="w-4 h-4" />
-                  <span>Simpan Identitas & Tahun Pelajaran</span>
-                </button>
-              </form>
-            </section>
+                <div className="mt-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                  Status Email/Password:{' '}
+                  <strong className="text-slate-900">
+                    {user.providerData.some((p) => p.providerId === 'password')
+                      ? 'Sudah aktif (siap dipakai login)'
+                      : 'Belum diatur pada akun ini'}
+                  </strong>
+                </div>
+
+                {teacherPwdNotice && (
+                  <div
+                    role="status"
+                    className="mt-3 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 leading-relaxed"
+                  >
+                    {teacherPwdNotice}
+                  </div>
+                )}
+
+                {teacherPwdError && (
+                  <div
+                    role="alert"
+                    className="mt-3 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 leading-relaxed"
+                  >
+                    {teacherPwdError}
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveTeacherPassword} className="mt-4 space-y-3.5">
+                  <div>
+                    <label
+                      htmlFor="teacher-new-pwd"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Password Baru (min. 6 karakter)
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="teacher-new-pwd"
+                        type={showTeacherPwd ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={teacherPwdDraft}
+                        onChange={(e) => setTeacherPwdDraft(e.target.value)}
+                        placeholder="Masukkan password login guru"
+                        className="w-full pl-3.5 pr-10 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTeacherPwd((prev) => !prev)}
+                        aria-label={showTeacherPwd ? 'Sembunyikan password' : 'Tampilkan password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700"
+                      >
+                        {showTeacherPwd ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="teacher-confirm-pwd"
+                      className="block text-xs font-medium text-slate-700 mb-1.5"
+                    >
+                      Ulangi Password
+                    </label>
+                    <input
+                      id="teacher-confirm-pwd"
+                      type={showTeacherPwd ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={teacherPwdConfirm}
+                      onChange={(e) => setTeacherPwdConfirm(e.target.value)}
+                      placeholder="Ketik ulang password"
+                      className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingTeacherPwd}
+                    className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors inline-flex items-center justify-center gap-2"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>
+                      {savingTeacherPwd ? 'Menyimpan Password...' : 'Simpan Password Login'}
+                    </span>
+                  </button>
+                </form>
+              </section>
+            </div>
           </div>
         )}
       </main>
@@ -3450,6 +4075,19 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="mt-3 p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+              <span>Ingin memasukkan banyak siswa sekaligus?</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddStudent(false);
+                  openStudentImportModal();
+                }}
+                className="font-semibold text-blue-700 hover:underline whitespace-nowrap"
+              >
+                Pakai Template Excel/CSV →
               </button>
             </div>
             <form onSubmit={handleCreateStudent} className="mt-4 space-y-3.5">
@@ -3522,6 +4160,65 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nama Guru / Wali Kelas
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={120}
+                  value={newStudent.homeroomTeacher}
+                  onChange={(e) =>
+                    setNewStudent((p) => ({ ...p, homeroomTeacher: e.target.value }))
+                  }
+                  placeholder={DEFAULT_HOMEROOM_TEACHER}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Kode Unik / Password Orang Tua
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    minLength={4}
+                    maxLength={32}
+                    value={newStudent.accessCode}
+                    onChange={(e) =>
+                      setNewStudent((p) => ({
+                        ...p,
+                        accessCode: e.target.value.toUpperCase(),
+                      }))
+                    }
+                    placeholder="Contoh: RK-7M2P9K"
+                    className="flex-1 px-3 py-2 text-sm font-mono uppercase tracking-wider border border-slate-300 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const used = new Set(
+                        data.students
+                          .map((s) => normalizeAccessCode(s.accessCode))
+                          .filter(Boolean),
+                      );
+                      setNewStudent((p) => ({
+                        ...p,
+                        accessCode: generateUniqueAccessCode(used),
+                      }));
+                    }}
+                    className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5 shrink-0"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Acak</span>
+                  </button>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Gunakan 4–32 karakter huruf kapital/angka (mis. RK-7M2P9K) untuk dibagikan ke wali murid.
+                </p>
+              </div>
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
@@ -3535,6 +4232,764 @@ export function TeacherPortal({ user, onLogout }: TeacherPortalProps) {
                   className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg"
                 >
                   Simpan Siswa
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Student Import via Template Modal */}
+      {showStudentImportModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Input Data Siswa Massal via Template — Kelas {activeClassName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                  Unduh template Excel/CSV, isi daftar siswa sekaligus, lalu upload agar otomatis masuk ke daftar preview sebelum disimpan. Terisi{' '}
+                  <span className="font-mono tabular-nums font-medium text-slate-700">
+                    {data.students.length}/{data.maxStudentsPerClass || 35}
+                  </span>{' '}
+                  siswa.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStudentImportModal(false)}
+                aria-label="Tutup menu import siswa"
+                className="text-slate-400 hover:text-slate-700 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto flex-1">
+              {/* Step 1 & 2: Download Template & Upload Area */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setStudentImportDragOver(true);
+                }}
+                onDragLeave={() => setStudentImportDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setStudentImportDragOver(false);
+                  const dropped = e.dataTransfer.files?.[0];
+                  if (dropped) {
+                    void processStudentImportFile(dropped);
+                  }
+                }}
+                className={`p-4 rounded-xl border transition-colors space-y-3 ${
+                  studentImportDragOver
+                    ? 'bg-blue-50/70 border-blue-400 border-dashed'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-700 mt-0.5 shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-slate-900">
+                        1. Unduh Template Siswa &nbsp;→&nbsp; 2. Isi di Excel/Sheets &nbsp;→&nbsp; 3. Upload File
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
+                        Kolom wajib: <strong>NIS</strong> dan <strong>Nama Lengkap Siswa</strong>. Tanggal lahir, nama orang tua, dan kode unik opsional (kode unik otomatis dibuatkan jika dikosongkan).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadStudentImportTemplate({
+                          schoolName: data.schoolSettings.schoolName,
+                          className: activeClassName,
+                          format: 'xlsx',
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Unduh Template (.xlsx)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadStudentImportTemplate({
+                          schoolName: data.schoolSettings.schoolName,
+                          className: activeClassName,
+                          format: 'csv',
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Template (.csv)</span>
+                    </button>
+
+                    <input
+                      ref={studentImportInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) {
+                          void processStudentImportFile(file);
+                        }
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      disabled={parsingStudentFile}
+                      onClick={() => studentImportInputRef.current?.click()}
+                      className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>
+                        {parsingStudentFile ? 'Membaca File...' : 'Upload File Siswa'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {studentImportError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700"
+                >
+                  {studentImportError}
+                </div>
+              )}
+
+              {studentImportRows.length > 0 && (
+                <form
+                  id="bulk-student-import-form"
+                  onSubmit={handleSaveBulkStudents}
+                  className="border border-slate-200 rounded-xl overflow-hidden"
+                >
+                  <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="text-slate-700">
+                      <span className="font-semibold text-emerald-700">
+                        Pratinjau dari {studentImportFileName}:
+                      </span>{' '}
+                      <span className="font-mono tabular-nums">
+                        {studentImportRows.filter((r) => r.selected).length}
+                      </span>{' '}
+                      dari{' '}
+                      <span className="font-mono tabular-nums">
+                        {studentImportRows.length}
+                      </span>{' '}
+                      baris dipilih untuk disimpan. Anda masih bisa mengedit langsung di tabel.
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStudentImportRows((prev) =>
+                            prev.map((r) => ({ ...r, selected: true })),
+                          )
+                        }
+                        className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-md"
+                      >
+                        Pilih Semua
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStudentImportRows([]);
+                          setStudentImportFileName(null);
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md"
+                      >
+                        Bersihkan
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto max-h-[45vh]">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 z-10">
+                        <tr>
+                          <th className="py-2 px-3 w-10 text-center">Pilih</th>
+                          <th className="py-2 px-2 w-28">NIS</th>
+                          <th className="py-2 px-2 min-w-[180px]">Nama Lengkap Siswa</th>
+                          <th className="py-2 px-2 w-32">Tgl Lahir</th>
+                          <th className="py-2 px-2 w-20">Kelas</th>
+                          <th className="py-2 px-2 min-w-[150px]">Orang Tua / Wali</th>
+                          <th className="py-2 px-2 w-32">Kode Unik</th>
+                          <th className="py-2 px-3">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {studentImportRows.map((row, idx) => {
+                          const existingDup = data.students.some(
+                            (s) =>
+                              s.nis.trim().toLowerCase() === row.nis.trim().toLowerCase(),
+                          );
+                          const validNis = /^[a-zA-Z0-9_-]{3,32}$/.test(row.nis.trim());
+                          const validName = row.name.trim().length > 0;
+
+                          return (
+                            <tr
+                              key={`${row.rowNumber}-${idx}`}
+                              className={row.selected ? 'bg-white' : 'bg-slate-50/70 opacity-75'}
+                            >
+                              <td className="py-2 px-3 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={row.selected}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, selected: e.target.checked }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="rounded border-slate-300 text-blue-700"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="text"
+                                  value={row.nis}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, nis: e.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="text"
+                                  value={row.name}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx ? { ...item, name: e.target.value } : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="date"
+                                  value={row.birthDate}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, birthDate: e.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="text"
+                                  value={row.className}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, className: e.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="text"
+                                  value={row.parentName}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? { ...item, parentName: e.target.value }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-2">
+                                <input
+                                  type="text"
+                                  maxLength={32}
+                                  value={row.accessCode}
+                                  onChange={(e) =>
+                                    setStudentImportRows((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? {
+                                              ...item,
+                                              accessCode: e.target.value.toUpperCase(),
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 text-xs font-mono uppercase border border-slate-300 rounded bg-white"
+                                />
+                              </td>
+                              <td className="py-2 px-3 text-[11px] whitespace-nowrap">
+                                {existingDup ? (
+                                  <span className="text-amber-700 font-medium">
+                                    NIS sudah terdaftar
+                                  </span>
+                                ) : !validNis || !validName ? (
+                                  <span className="text-red-700 font-medium">
+                                    Cek NIS / Nama
+                                  </span>
+                                ) : (
+                                  <span className="text-emerald-700 font-medium">
+                                    Siap simpan
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs text-slate-500">
+                Sisa kuota kelas:{' '}
+                <strong className="font-mono tabular-nums text-slate-800">
+                  {Math.max(0, (data.maxStudentsPerClass || 35) - data.students.length)}
+                </strong>{' '}
+                siswa
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowStudentImportModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="submit"
+                  form="bulk-student-import-form"
+                  disabled={
+                    savingBulkStudents ||
+                    studentImportRows.filter((r) => r.selected).length === 0
+                  }
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {savingBulkStudents
+                      ? 'Menyimpan ke Firestore...'
+                      : `Simpan ${studentImportRows.filter((r) => r.selected).length} Siswa ke Kelas`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manage Parent Login Access Codes Modal */}
+      {showAccessCodesModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Kode Unik Login Orang Tua — Kelas {activeClassName}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                  Orang tua masuk hanya dengan <strong>NIS + Kode Unik</strong>. Anda dapat mengubah kode khusus atau mengacak ulang kode kapan saja.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAccessCodesModal(false)}
+                aria-label="Tutup pengelola kode login"
+                className="text-slate-400 hover:text-slate-700 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-6 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="relative flex-1 max-w-xs">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={accessCodeSearch}
+                  onChange={(e) => setAccessCodeSearch(e.target.value)}
+                  placeholder="Cari NIS atau nama siswa..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadStudentAccessCodesFile({
+                      schoolName: data.schoolSettings.schoolName,
+                      className: activeClassName,
+                      students: classStudents,
+                      format: 'xlsx',
+                    })
+                  }
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Unduh Kode (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadStudentAccessCodesFile({
+                      schoolName: data.schoolSettings.schoolName,
+                      className: activeClassName,
+                      students: classStudents,
+                      format: 'csv',
+                    })
+                  }
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Unduh (.csv)</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-y-auto flex-1">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600 z-10">
+                  <tr>
+                    <th className="py-2.5 px-4 w-10 font-mono">No</th>
+                    <th className="py-2.5 px-3">Siswa & Orang Tua</th>
+                    <th className="py-2.5 px-3 font-mono whitespace-nowrap">Tgl Lahir</th>
+                    <th className="py-2.5 px-3">Kode Unik (Password)</th>
+                    <th className="py-2.5 px-4 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {classStudents
+                    .filter((s) => {
+                      const q = accessCodeSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        s.nis.toLowerCase().includes(q) ||
+                        s.name.toLowerCase().includes(q) ||
+                        s.parentName.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((s, idx) => {
+                      const draftVal = (draftAccessCodes[s.nis] ?? s.accessCode ?? '').toUpperCase();
+                      const isModified =
+                        normalizeAccessCode(draftVal) !== normalizeAccessCode(s.accessCode);
+                      const isBusy = busyAccessNis === s.nis;
+
+                      return (
+                        <tr key={s.nis} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-medium text-slate-900">
+                              {s.name}{' '}
+                              <span className="font-mono tabular-nums text-slate-500 font-normal">
+                                ({s.nis})
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Wali: {s.parentName}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                            {s.birthDate}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                maxLength={32}
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setDraftAccessCodes((prev) => ({
+                                    ...prev,
+                                    [s.nis]: e.target.value.toUpperCase(),
+                                  }))
+                                }
+                                placeholder="RK-XXXXXX"
+                                className="w-36 px-2.5 py-1.5 text-xs font-mono uppercase tracking-wider border border-slate-300 rounded-md bg-white text-slate-900"
+                              />
+                              {isModified && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleSaveStudentAccessCode(s, draftVal)}
+                                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md whitespace-nowrap"
+                                >
+                                  {isBusy ? '...' : 'Simpan'}
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleSaveStudentAccessCode(s)}
+                                title="Buat kode unik baru secara acak"
+                                className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>Acak Ulang</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!s.accessCode}
+                                onClick={() => handleCopyParentLoginInfo(s)}
+                                title="Salin NIS dan kode unik untuk dibagikan ke WhatsApp"
+                                className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded-md inline-flex items-center gap-1"
+                              >
+                                {copiedLoginNis === s.nis ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-700" />
+                                    <span className="text-emerald-700">Tersalin</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Salin Info</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Edit Latest Info Running Text Modal */}
+      {showLatestInfoModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full p-6 space-y-4">
+            <div className="flex items-start justify-between gap-4 pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Input Info Terbaru (Running Teks Penting)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                  Pengumuman yang disimpan di sini tampil sebagai running teks ber-highlight mencolok di halaman depan dan portal orang tua.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLatestInfoModal(false)}
+                aria-label="Tutup form info terbaru"
+                className="text-slate-400 hover:text-slate-700 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveLatestInfo} className="space-y-4">
+              <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900">
+                    Status Tampilan Running Teks
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Aktifkan agar orang tua langsung melihat pengumuman terbaru.
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={latestInfoActiveDraft}
+                    onChange={(e) => setLatestInfoActiveDraft(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-700"
+                  />
+                  <span>{latestInfoActiveDraft ? 'Aktif' : 'Nonaktif'}</span>
+                </label>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="modal-latest-info-label"
+                  className="block text-xs font-medium text-slate-700 mb-1.5"
+                >
+                  Label Highlight Penting
+                </label>
+                <input
+                  id="modal-latest-info-label"
+                  type="text"
+                  maxLength={40}
+                  value={latestInfoLabelDraft}
+                  onChange={(e) => setLatestInfoLabelDraft(e.target.value.toUpperCase())}
+                  placeholder="INFO PENTING"
+                  className="w-full px-3.5 py-2 text-sm font-semibold uppercase tracking-wide border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {['INFO PENTING', 'PENGUMUMAN RESMI', 'SEGERA', 'PERHATIAN'].map(
+                    (preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setLatestInfoLabelDraft(preset)}
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
+                          latestInfoLabelDraft === preset
+                            ? 'bg-red-700 text-white border-red-700'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ),
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label
+                    htmlFor="modal-latest-info-text"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Teks Info Terbaru
+                  </label>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                    {latestInfoDraft.length}/600
+                  </span>
+                </div>
+                <textarea
+                  id="modal-latest-info-text"
+                  rows={3}
+                  maxLength={600}
+                  value={latestInfoDraft}
+                  onChange={(e) => setLatestInfoDraft(e.target.value)}
+                  placeholder="Tulis pengumuman penting untuk orang tua / wali murid..."
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Bisa menulis beberapa pengumuman (pisahkan dengan baris baru / Enter).
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Kecepatan Teks Berjalan
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ['lambat', 'Lambat'],
+                        ['sedang', 'Sedang'],
+                        ['cepat', 'Cepat'],
+                      ] as [RunningTextSpeed, string][]
+                    ).map(([opt, labelText]) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => setLatestInfoSpeedDraft(opt)}
+                        className={`px-2 py-1.5 text-xs font-semibold rounded-md border transition-colors ${
+                          latestInfoSpeedDraft === opt
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        {labelText}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">
+                      Jeda Saat Hover / Sentuh
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Teks berhenti saat diarahkan kursor atau disentuh.
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={latestInfoPauseOnHoverDraft}
+                      onChange={(e) => setLatestInfoPauseOnHoverDraft(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-700"
+                    />
+                    <span>{latestInfoPauseOnHoverDraft ? 'Aktif' : 'Nonaktif'}</span>
+                  </label>
+                </div>
+              </div>
+
+              {latestInfoActiveDraft && latestInfoDraft.trim() && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-600">
+                    Pratinjau Running Teks:
+                  </div>
+                  <LatestInfoTicker
+                    label={latestInfoLabelDraft}
+                    text={latestInfoDraft}
+                    defaultSpeed={latestInfoSpeedDraft}
+                    pauseOnHover={latestInfoPauseOnHoverDraft}
+                    variant="banner"
+                  />
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowLatestInfoModal(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingLatestInfo}
+                  className="px-4 py-2 text-xs font-medium text-white bg-red-700 hover:bg-red-800 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{savingLatestInfo ? 'Menyimpan...' : 'Simpan & Tayangkan'}</span>
                 </button>
               </div>
             </form>
